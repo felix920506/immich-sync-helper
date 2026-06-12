@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from immich_sync_helper.backends import create_backend
+from immich_sync_helper.backends.api import ImmichApiBackend
+from immich_sync_helper.backends.cli_backend import _extract_json, ImmichCliBackend
+from immich_sync_helper.credentials import ResolvedCredentials
+from immich_sync_helper.models import FileStatus, UploadCandidate
+
+
+class FakeResponse:
+    def __init__(self, payload: dict, status_code: int = 200):
+        self._payload = payload
+        self.status_code = status_code
+        self.text = str(payload)
+
+    def json(self) -> dict:
+        return self._payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+class BackendTests(unittest.TestCase):
+    def test_api_backend_connection_preflight_and_upload(self) -> None:
+        calls = []
+
+        def request(method, url, **kwargs):  # noqa: ANN001
+            calls.append((method, url, kwargs))
+            if url.endswith("/server/version"):
+                return FakeResponse({"major": 1, "minor": 2, "patch": 3})
+            if url.endswith("/auth/validateToken"):
+                return FakeResponse({"authStatus": True})
+            if url.endswith("/assets/bulk-upload-check"):
+                assets = kwargs.get("json", {}).get("assets", [])
+                return FakeResponse(
+                    {
+                        "results": [
+                            {"id": asset["id"], "action": "accept"}
+                            for asset in assets
+                        ]
+                    }
+                )
+            if url.endswith("/assets"):
+                return FakeResponse({"id": "asset-1", "status": "created"})
+            raise AssertionError(url)
+
+        fake_httpx = types.SimpleNamespace(
+            request=request,
+            HTTPError=Exception,
+            HTTPStatusError=Exception,
+        )
+
+        with mock.patch.dict(sys.modules, {"httpx": fake_httpx}):
+            with tempfile.TemporaryDirectory() as directory:
+                file_path = Path(directory) / "photo.jpg"
+                file_path.write_bytes(b"image")
+                candidate = UploadCandidate(
+                    local_id="abc",
+                    path=file_path,
+                    filename=file_path.name,
+                    size=file_path.stat().st_size,
+                    mtime_ns=file_path.stat().st_mtime_ns,
+                    ctime_ns=file_path.stat().st_ctime_ns,
+                    sha1="abc",
+                )
+                backend = ImmichApiBackend(server_url="http://example/api", api_key="key")
+                self.assertEqual(backend.check_connection(), "Immich 1.2.3")
+                decisions = backend.preflight([candidate])
+                self.assertEqual(decisions["abc"].action.value, "accept")
+                result = backend.upload(candidate)
+                self.assertEqual(result.status, FileStatus.UPLOADED)
+                self.assertEqual(result.asset_id, "asset-1")
+
+        self.assertEqual(calls[0][1], "http://example/api/server/version")
+        self.assertFalse(calls[0][2]["follow_redirects"])
+        self.assertEqual(calls[1][2]["headers"]["x-api-key"], "key")
+        self.assertFalse(calls[1][2]["follow_redirects"])
+        self.assertEqual(calls[1][1], "http://example/api/auth/validateToken")
+
+    def test_api_backend_logs_in_with_email_password_when_no_api_key(self) -> None:
+        calls = []
+
+        def request(method, url, **kwargs):  # noqa: ANN001
+            calls.append((method, url, kwargs))
+            if url.endswith("/server/version"):
+                return FakeResponse({"major": 1, "minor": 2, "patch": 3})
+            if url.endswith("/auth/login"):
+                self.assertEqual(
+                    kwargs["json"],
+                    {"email": "person@example.com", "password": "secret"},
+                )
+                return FakeResponse({"accessToken": "token-1"})
+            if url.endswith("/auth/validateToken"):
+                return FakeResponse({"authStatus": True})
+            raise AssertionError(url)
+
+        fake_httpx = types.SimpleNamespace(
+            request=request,
+            HTTPError=Exception,
+            HTTPStatusError=Exception,
+        )
+        credentials = ResolvedCredentials(email="person@example.com", password="secret")
+
+        with mock.patch.dict(sys.modules, {"httpx": fake_httpx}):
+            backend = ImmichApiBackend(server_url="http://example/api", credentials=credentials)
+            self.assertEqual(backend.check_connection(), "Immich 1.2.3")
+
+        login_call = calls[1]
+        check_call = calls[2]
+        self.assertEqual(login_call[1], "http://example/api/auth/login")
+        self.assertFalse(login_call[2]["follow_redirects"])
+        self.assertEqual(check_call[1], "http://example/api/auth/validateToken")
+        self.assertEqual(check_call[2]["headers"]["Authorization"], "Bearer token-1")
+        self.assertFalse(check_call[2]["follow_redirects"])
+
+    def test_cli_backend_rejects_email_password_credentials(self) -> None:
+        credentials = ResolvedCredentials(email="person@example.com", password="secret")
+        with self.assertRaisesRegex(ValueError, "CLI backend requires an API key"):
+            create_backend("cli", server_url="http://example/api", credentials=credentials)
+
+    def test_cli_backend_extracts_json_after_log_lines(self) -> None:
+        output = "one\ntwo\n{\"newFiles\": [], \"duplicates\": []}"
+        self.assertEqual(_extract_json(output), {"newFiles": [], "duplicates": []})
+
+    def test_cli_backend_sets_expected_environment(self) -> None:
+        completed = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch("shutil.which", return_value="/usr/local/bin/immich"):
+            with mock.patch("subprocess.run", return_value=completed) as run:
+                backend = ImmichCliBackend(server_url="http://example/api", api_key="key")
+                self.assertEqual(backend.check_connection(), "Immich CLI reachable")
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["env"]["IMMICH_INSTANCE_URL"], "http://example/api")
+        self.assertEqual(kwargs["env"]["IMMICH_API_KEY"], "key")
+
+
+if __name__ == "__main__":
+    unittest.main()
