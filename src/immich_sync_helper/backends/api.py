@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import re
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from immich_sync_helper.models import (
     UploadDecision,
     UploadResult,
 )
+from immich_sync_helper.timestamps import upload_timestamps
 
 
 class ImmichApiBackend:
@@ -71,9 +73,16 @@ class ImmichApiBackend:
         return decisions
 
     def upload(self, candidate: UploadCandidate) -> UploadResult:
+        file_created_at, file_modified_at = upload_timestamps(
+            candidate.path,
+            created_ns=candidate.ctime_ns,
+            modified_ns=candidate.mtime_ns,
+        )
         data = {
-            "fileCreatedAt": _immich_timestamp(candidate.ctime_ns),
-            "fileModifiedAt": _immich_timestamp(candidate.mtime_ns),
+            "deviceAssetId": candidate.local_id,
+            "deviceId": _device_id(),
+            "fileCreatedAt": file_created_at,
+            "fileModifiedAt": file_modified_at,
             "filename": candidate.filename,
         }
         mime_type = _guess_content_type(candidate.path)
@@ -134,15 +143,18 @@ class ImmichApiBackend:
         return self._access_token
 
 
-def _immich_timestamp(ns: int) -> str:
-    value = datetime.fromtimestamp(ns / 1_000_000_000, tz=UTC)
-    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
 def _guess_content_type(path: Path) -> str:
     import mimetypes
 
     return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def _device_id() -> str:
+    hostname = socket.gethostname().strip().lower()
+    hostname = re.sub(r"[^a-z0-9_.-]+", "-", hostname).strip("-._")
+    if not hostname:
+        hostname = "unknown-host"
+    return f"{hostname}-immich-sync-helper"
 
 
 def _http_error_message(response) -> str:  # noqa: ANN001

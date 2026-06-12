@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from immich_sync_helper.backends import create_backend
-from immich_sync_helper.backends.api import ImmichApiBackend
+from immich_sync_helper.backends.api import _device_id, ImmichApiBackend
 from immich_sync_helper.backends.cli_backend import _extract_json, ImmichCliBackend
 from immich_sync_helper.credentials import ResolvedCredentials
 from immich_sync_helper.models import FileStatus, UploadCandidate
@@ -70,11 +70,15 @@ class BackendTests(unittest.TestCase):
                     ctime_ns=file_path.stat().st_ctime_ns,
                     sha1="abc",
                 )
-                backend = ImmichApiBackend(server_url="http://example/api", api_key="key")
-                self.assertEqual(backend.check_connection(), "Immich 1.2.3")
-                decisions = backend.preflight([candidate])
-                self.assertEqual(decisions["abc"].action.value, "accept")
-                result = backend.upload(candidate)
+                with mock.patch(
+                    "immich_sync_helper.backends.api.socket.gethostname",
+                    return_value="My Host.local",
+                ):
+                    backend = ImmichApiBackend(server_url="http://example/api", api_key="key")
+                    self.assertEqual(backend.check_connection(), "Immich 1.2.3")
+                    decisions = backend.preflight([candidate])
+                    self.assertEqual(decisions["abc"].action.value, "accept")
+                    result = backend.upload(candidate)
                 self.assertEqual(result.status, FileStatus.UPLOADED)
                 self.assertEqual(result.asset_id, "asset-1")
 
@@ -83,6 +87,14 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(calls[1][2]["headers"]["x-api-key"], "key")
         self.assertFalse(calls[1][2]["follow_redirects"])
         self.assertEqual(calls[1][1], "http://example/api/auth/validateToken")
+        upload_call = calls[-1]
+        self.assertEqual(upload_call[1], "http://example/api/assets")
+        self.assertEqual(upload_call[2]["data"]["deviceAssetId"], "abc")
+        self.assertEqual(upload_call[2]["data"]["deviceId"], "my-host.local-immich-sync-helper")
+
+    def test_api_backend_device_id_falls_back_when_hostname_is_empty(self) -> None:
+        with mock.patch("immich_sync_helper.backends.api.socket.gethostname", return_value=""):
+            self.assertEqual(_device_id(), "unknown-host-immich-sync-helper")
 
     def test_api_backend_logs_in_with_email_password_when_no_api_key(self) -> None:
         calls = []

@@ -14,6 +14,10 @@ The first target is macOS. The service integration is isolated behind a
 LaunchAgent manager so other platforms can be added without changing the sync
 engine.
 
+Uploads prefer image metadata timestamps from JPEG EXIF or PNG text metadata.
+If an image timestamp has no timezone offset, it is interpreted in the local
+system timezone before being sent to Immich.
+
 ## Development
 
 ```sh
