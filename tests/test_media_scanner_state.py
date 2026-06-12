@@ -62,6 +62,44 @@ class MediaScannerStateTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_state_finds_and_marks_remote_assets_under_watch_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            watched = root / "watched"
+            outside = root / "outside"
+            watched.mkdir()
+            outside.mkdir()
+            watched_file = watched / "photo.jpg"
+            outside_file = outside / "photo.jpg"
+            watched_file.write_bytes(b"watched")
+            outside_file.write_bytes(b"outside")
+
+            store = StateStore(root / "state.sqlite3")
+            try:
+                watched_snapshot = snapshot_file(watched_file)
+                outside_snapshot = snapshot_file(outside_file)
+                self.assertIsNotNone(watched_snapshot)
+                self.assertIsNotNone(outside_snapshot)
+                store.upsert_snapshot(watched_snapshot)
+                store.upsert_snapshot(outside_snapshot)
+                candidates = {candidate.path: candidate for candidate in store.next_candidates(10)}
+                watched_candidate = candidates[watched_file.resolve()]
+                outside_candidate = candidates[outside_file.resolve()]
+                store.complete(watched_candidate, UploadResult(FileStatus.UPLOADED, asset_id="asset-watched"))
+                store.complete(outside_candidate, UploadResult(FileStatus.UPLOADED, asset_id="asset-outside"))
+
+                self.assertEqual(
+                    store.remote_asset_ids_for_watch_paths([watched.as_uri()]),
+                    ["asset-watched"],
+                )
+                self.assertEqual(store.mark_remote_trashed(["asset-watched"]), 1)
+                recent = {record.path: record for record in store.recent(10)}
+                self.assertEqual(recent[watched_file.resolve()].status, FileStatus.REMOTE_TRASHED)
+                self.assertIsNone(recent[watched_file.resolve()].remote_asset_id)
+                self.assertEqual(recent[outside_file.resolve()].remote_asset_id, "asset-outside")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

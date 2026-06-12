@@ -13,6 +13,7 @@ class FileStatus(StrEnum):
     UNSUPPORTED = "unsupported"
     FAILED = "failed"
     SKIPPED = "skipped"
+    REMOTE_TRASHED = "remote_trashed"
 
 
 class UploadAction(StrEnum):

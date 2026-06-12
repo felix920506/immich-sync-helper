@@ -24,6 +24,8 @@ from immich_sync_helper.credentials import (
     set_api_key,
 )
 from immich_sync_helper.logging_setup import configure_logging
+from immich_sync_helper.models import FileStatus, UploadCandidate, UploadResult
+from immich_sync_helper.scanner import scan_roots
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
 from immich_sync_helper.watcher import FolderWatcher
@@ -300,6 +302,7 @@ def run_gui(config_path: Path) -> int:
             self.add_folder = QPushButton("Add Folder")
             self.connection = QPushButton("Connection")
             self.save = QPushButton("Save")
+            self.trash_remote = QPushButton("Trash Remote")
             self.start = QPushButton("Start")
             self.pause = QPushButton("Pause")
             self.stop = QPushButton("Stop")
@@ -309,6 +312,7 @@ def run_gui(config_path: Path) -> int:
                 self.add_folder,
                 self.connection,
                 self.save,
+                self.trash_remote,
                 self.start,
                 self.pause,
                 self.stop,
@@ -328,6 +332,7 @@ def run_gui(config_path: Path) -> int:
             self.add_folder.clicked.connect(self._add_folder)
             self.connection.clicked.connect(lambda: self._open_auth_dialog())
             self.save.clicked.connect(self._save)
+            self.trash_remote.clicked.connect(self._trash_remote_watch_assets)
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
             self.stop.clicked.connect(self._stop)
@@ -356,6 +361,92 @@ def run_gui(config_path: Path) -> int:
             if not folder:
                 return
             self.paths.add_watch_paths([folder])
+
+        def _trash_remote_watch_assets(self) -> None:
+            try:
+                self._save()
+                config = load_config(self.config_path)
+                if not config.watch_paths:
+                    QMessageBox.information(self, "No Watch Folders", "No watch folders are configured.")
+                    return
+                credentials = resolve_credentials(config.auth_email)
+                backend = create_backend(
+                    "api",
+                    server_url=config.normalized_server_url,
+                    credentials=credentials,
+                )
+                state = StateStore(config.resolved_state_db)
+                try:
+                    candidates = self._scan_trash_candidates(config, state)
+                    candidates_by_id: dict[str, list[UploadCandidate]] = {}
+                    for candidate in candidates:
+                        candidates_by_id.setdefault(candidate.local_id, []).append(candidate)
+                    asset_ids = set(state.remote_asset_ids_for_watch_paths(config.watch_paths))
+                    for batch in _chunks(candidates, 100):
+                        for decision in backend.preflight(batch).values():
+                            if decision.asset_id and not decision.is_trashed:
+                                asset_ids.add(decision.asset_id)
+                                for candidate in candidates_by_id.get(decision.local_id, []):
+                                    state.complete(
+                                        candidate,
+                                        UploadResult(
+                                            FileStatus.DUPLICATE,
+                                            asset_id=decision.asset_id,
+                                            message="duplicate",
+                                        ),
+                                    )
+
+                    if not asset_ids:
+                        QMessageBox.information(
+                            self,
+                            "No Remote Assets",
+                            "No matching remote Immich assets were found for the files in the watch folders.",
+                        )
+                        return
+
+                    count = len(asset_ids)
+                    answer = QMessageBox.question(
+                        self,
+                        "Move Remote Assets to Trash",
+                        (
+                            f"Move {count} matching Immich asset(s) to trash?\n\n"
+                            "Local files in the watch folders will not be changed."
+                        ),
+                    )
+                    if answer != QMessageBox.StandardButton.Yes:
+                        return
+
+                    moved = backend.trash_assets(sorted(asset_ids))
+                    state.mark_remote_trashed(asset_ids)
+                finally:
+                    state.close()
+            except Exception as exc:
+                QMessageBox.critical(self, "Remote Trash Failed", str(exc))
+                return
+
+            self.status.setText(f"Moved {moved} remote asset(s) to Immich trash")
+            self._refresh_recent()
+
+        def _scan_trash_candidates(
+            self,
+            config: AppConfig,
+            state: StateStore,
+        ) -> list[UploadCandidate]:
+            candidates: list[UploadCandidate] = []
+            for snapshot in scan_roots(config):
+                state.upsert_snapshot(snapshot)
+                candidates.append(
+                    UploadCandidate(
+                        local_id=snapshot.sha1,
+                        path=snapshot.path,
+                        filename=snapshot.path.name,
+                        size=snapshot.size,
+                        mtime_ns=snapshot.mtime_ns,
+                        ctime_ns=snapshot.ctime_ns,
+                        sha1=snapshot.sha1,
+                    )
+                )
+            return candidates
 
         def _ensure_auth_ready(self) -> None:
             try:
@@ -513,3 +604,8 @@ def _folders_from_mime(mime_data) -> list[str]:  # noqa: ANN001
         if path and Path(path).is_dir():
             folders.append(path)
     return folders
+
+
+def _chunks(values: list, size: int):
+    for index in range(0, len(values), size):
+        yield values[index : index + size]

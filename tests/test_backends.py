@@ -47,6 +47,8 @@ class BackendTests(unittest.TestCase):
                         ]
                     }
                 )
+            if method == "DELETE" and url.endswith("/assets"):
+                return FakeResponse({})
             if url.endswith("/assets"):
                 return FakeResponse({"id": "asset-1", "status": "created"})
             raise AssertionError(url)
@@ -91,6 +93,11 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(upload_call[1], "http://example/api/assets")
         self.assertEqual(upload_call[2]["data"]["deviceAssetId"], "abc")
         self.assertEqual(upload_call[2]["data"]["deviceId"], "my-host.local-immich-sync-helper")
+        self.assertEqual(backend.trash_assets(["asset-1", "asset-1", "asset-2"]), 2)
+        delete_call = calls[-1]
+        self.assertEqual(delete_call[0], "DELETE")
+        self.assertEqual(delete_call[1], "http://example/api/assets")
+        self.assertEqual(delete_call[2]["json"], {"ids": ["asset-1", "asset-2"], "force": False})
 
     def test_api_backend_device_id_falls_back_when_hostname_is_empty(self) -> None:
         with mock.patch("immich_sync_helper.backends.api.socket.gethostname", return_value=""):

@@ -16,6 +16,9 @@ class UploadBackend(Protocol):
     def upload(self, candidate: UploadCandidate) -> UploadResult:
         """Upload one candidate and return its terminal upload result."""
 
+    def trash_assets(self, asset_ids: list[str]) -> int:
+        """Move remote assets to trash and return the number requested."""
+
 
 def create_backend(
     kind: str,

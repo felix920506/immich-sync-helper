@@ -80,7 +80,7 @@ class SyncEngine:
         for candidate in candidates:
             decision = decisions.get(candidate.local_id)
             if decision and decision.action == UploadAction.REJECT:
-                self._complete_rejected(candidate, decision.reason)
+                self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
                 processed += 1
                 continue
 
@@ -123,9 +123,15 @@ class SyncEngine:
             self._emit("failed", f"preflight failed: {exc}")
             return None
 
-    def _complete_rejected(self, candidate: UploadCandidate, reason: RejectReason | None) -> None:
+    def _complete_rejected(
+        self,
+        candidate: UploadCandidate,
+        reason: RejectReason | None,
+        *,
+        asset_id: str | None = None,
+    ) -> None:
         if reason == RejectReason.DUPLICATE:
-            result = UploadResult(FileStatus.DUPLICATE, message="duplicate")
+            result = UploadResult(FileStatus.DUPLICATE, asset_id=asset_id, message="duplicate")
         elif reason == RejectReason.UNSUPPORTED_FORMAT:
             result = UploadResult(FileStatus.UNSUPPORTED, message="unsupported-format")
         else:

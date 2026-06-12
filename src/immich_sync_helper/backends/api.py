@@ -97,6 +97,12 @@ class ImmichApiBackend:
             return UploadResult(FileStatus.DUPLICATE, asset_id=asset_id, message="duplicate")
         return UploadResult(FileStatus.UPLOADED, asset_id=asset_id)
 
+    def trash_assets(self, asset_ids: list[str]) -> int:
+        unique_ids = list(dict.fromkeys(asset_id for asset_id in asset_ids if asset_id))
+        for batch in _chunks(unique_ids, 1000):
+            self._request("DELETE", "/assets", json={"ids": batch, "force": False})
+        return len(unique_ids)
+
     def _request(self, method: str, path: str, *, authenticated: bool = True, **kwargs: Any):
         headers = dict(kwargs.pop("headers", {}))
         if authenticated:
@@ -155,6 +161,11 @@ def _device_id() -> str:
     if not hostname:
         hostname = "unknown-host"
     return f"{hostname}-immich-sync-helper"
+
+
+def _chunks(values: list[str], size: int):
+    for index in range(0, len(values), size):
+        yield values[index : index + size]
 
 
 def _http_error_message(response) -> str:  # noqa: ANN001

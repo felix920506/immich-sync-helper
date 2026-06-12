@@ -5,6 +5,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
+from .config import normalize_watch_path
 from .models import FileSnapshot, FileStatus, QueueRecord, UploadCandidate, UploadResult
 
 
@@ -244,6 +245,50 @@ class StateStore:
         rows = self._db.execute("SELECT path FROM files").fetchall()
         return {Path(str(row["path"])) for row in rows}
 
+    def remote_asset_ids_for_watch_paths(self, watch_paths: Iterable[str]) -> list[str]:
+        roots = [Path(normalize_watch_path(path)).resolve() for path in watch_paths if normalize_watch_path(path)]
+        if not roots:
+            return []
+
+        rows = self._db.execute(
+            """
+            SELECT path, remote_asset_id
+              FROM files
+             WHERE remote_asset_id IS NOT NULL AND remote_asset_id != ''
+            """
+        ).fetchall()
+        seen: set[str] = set()
+        asset_ids: list[str] = []
+        for row in rows:
+            path = Path(str(row["path"]))
+            if not path.exists() or not path.is_file():
+                continue
+            if not _is_under_any_root(path, roots):
+                continue
+            asset_id = str(row["remote_asset_id"])
+            if asset_id in seen:
+                continue
+            seen.add(asset_id)
+            asset_ids.append(asset_id)
+        return asset_ids
+
+    def mark_remote_trashed(self, asset_ids: Iterable[str]) -> int:
+        unique_ids = list(dict.fromkeys(asset_id for asset_id in asset_ids if asset_id))
+        if not unique_ids:
+            return 0
+        now = time.time()
+        cursor = self._db.executemany(
+            """
+            UPDATE files
+               SET status = ?, remote_asset_id = NULL, last_error = NULL,
+                   next_attempt_at = 0, updated_at = ?
+             WHERE remote_asset_id = ?
+            """,
+            [(FileStatus.REMOTE_TRASHED.value, now, asset_id) for asset_id in unique_ids],
+        )
+        self._db.commit()
+        return int(cursor.rowcount)
+
     def _row_to_candidate(self, row: sqlite3.Row) -> UploadCandidate:
         path = Path(str(row["path"]))
         return UploadCandidate(
@@ -269,3 +314,17 @@ class StateStore:
             last_error=row["last_error"],
             remote_asset_id=row["remote_asset_id"],
         )
+
+
+def _is_under_any_root(path: Path, roots: list[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except FileNotFoundError:
+        return False
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        return True
+    return False
