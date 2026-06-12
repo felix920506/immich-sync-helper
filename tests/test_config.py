@@ -11,6 +11,8 @@ from immich_sync_helper.config import (
     AppConfig,
     load_config,
     normalize_server_url,
+    normalize_watch_path,
+    normalize_watch_paths,
     resolve_setup_server_url,
     save_config,
 )
@@ -49,6 +51,33 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(resolved, "https://public.example.com/api")
         self.assertEqual(calls[0][0], "http://immich.example.com/api/server/version")
         self.assertTrue(calls[0][1]["follow_redirects"])
+
+    def test_normalize_watch_paths_accepts_file_urls(self) -> None:
+        self.assertEqual(
+            normalize_watch_path("file:///Users/user/Pictures/screenshots/"),
+            "/Users/user/Pictures/screenshots",
+        )
+        self.assertEqual(
+            normalize_watch_paths(
+                [
+                    "file:///Users/user/Pictures/screenshots/",
+                    "/Users/user/Pictures/screenshots",
+                    "",
+                ]
+            ),
+            ["/Users/user/Pictures/screenshots"],
+        )
+
+    def test_load_config_normalizes_existing_file_url_watch_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(
+                'server_url = "http://host:2283/api"\n'
+                'watch_paths = ["file:///Users/user/Pictures/screenshots/"]\n',
+                encoding="utf-8",
+            )
+            loaded = load_config(path)
+            self.assertEqual(loaded.watch_paths, ["/Users/user/Pictures/screenshots"])
 
     def test_config_round_trips_toml(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

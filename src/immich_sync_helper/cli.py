@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from .backends import create_backend
-from .config import AppConfig, load_config, resolve_setup_server_url, save_config
+from .config import AppConfig, load_config, normalize_watch_paths, resolve_setup_server_url, save_config
 from .credentials import (
     delete_account_password,
     delete_api_key,
@@ -96,7 +96,7 @@ def cmd_init(args: argparse.Namespace, config_path: Path) -> int:
     if args.server_url is not None:
         config.server_url = resolve_setup_server_url(args.server_url)
     if args.watch_paths is not None:
-        config.watch_paths = [str(Path(path).expanduser()) for path in args.watch_paths]
+        config.watch_paths = normalize_watch_paths(args.watch_paths)
     if args.backend is not None:
         config.backend = args.backend
     if args.concurrency is not None:

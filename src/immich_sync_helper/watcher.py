@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from .config import AppConfig
+from .config import AppConfig, normalize_watch_path
 
 
 class FolderWatcher:
@@ -41,7 +41,7 @@ class FolderWatcher:
         observer = Observer()
         scheduled = 0
         for raw_root in self.config.watch_paths:
-            root = Path(raw_root).expanduser()
+            root = Path(normalize_watch_path(raw_root))
             if root.exists() and root.is_dir():
                 observer.schedule(Handler(), str(root), recursive=self.config.recursive)
                 scheduled += 1

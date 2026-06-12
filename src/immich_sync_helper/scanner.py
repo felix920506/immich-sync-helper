@@ -5,7 +5,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from .config import AppConfig
+from .config import AppConfig, normalize_watch_path
 from .media import is_ignored, is_supported_media
 from .models import FileSnapshot
 
@@ -27,7 +27,7 @@ def iter_media_files(root: Path, config: AppConfig) -> Iterator[Path]:
 
 def scan_roots(config: AppConfig) -> Iterator[FileSnapshot]:
     for raw_root in config.watch_paths:
-        root = Path(raw_root).expanduser()
+        root = Path(normalize_watch_path(raw_root))
         for path in iter_media_files(root, config):
             snapshot = snapshot_file(path)
             if snapshot is not None:

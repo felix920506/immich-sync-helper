@@ -8,7 +8,7 @@ from pathlib import Path
 from immich_sync_helper.config import AppConfig
 from immich_sync_helper.media import is_ignored, is_supported_media
 from immich_sync_helper.models import FileStatus, UploadResult
-from immich_sync_helper.scanner import iter_media_files, snapshot_file
+from immich_sync_helper.scanner import iter_media_files, scan_roots, snapshot_file
 from immich_sync_helper.state import StateStore
 
 
@@ -28,6 +28,9 @@ class MediaScannerStateTests(unittest.TestCase):
             self.assertFalse(is_supported_media(unsupported))
             self.assertTrue(is_ignored(hidden, root, config.ignore_globs, include_hidden=False))
             self.assertEqual(list(iter_media_files(root, config)), [photo])
+
+            uri_config = AppConfig(watch_paths=[root.as_uri()])
+            self.assertEqual([snapshot.path for snapshot in scan_roots(uri_config)], [photo.resolve()])
 
     def test_state_tracks_changes_and_terminal_results(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .paths import default_config_path, default_state_path
 
@@ -56,6 +56,33 @@ def normalize_server_url(url: str) -> str:
     if stripped.endswith("/api"):
         return stripped
     return f"{stripped}/api"
+
+
+def normalize_watch_path(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        return ""
+
+    split = urlsplit(stripped)
+    if split.scheme.lower() == "file":
+        path = unquote(split.path)
+        if split.netloc and split.netloc.lower() != "localhost":
+            path = f"//{split.netloc}{path}"
+        return str(Path(path).expanduser())
+
+    return str(Path(stripped).expanduser())
+
+
+def normalize_watch_paths(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for value in values:
+        path = normalize_watch_path(value)
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        normalized.append(path)
+    return normalized
 
 
 def resolve_setup_server_url(url: str, *, timeout: float = 10.0) -> str:
@@ -113,7 +140,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     return AppConfig(
         server_url=str(raw.get("server_url", "")),
         auth_email=str(raw.get("auth_email", raw.get("account", ""))),
-        watch_paths=[str(item) for item in raw.get("watch_paths", [])],
+        watch_paths=normalize_watch_paths([str(item) for item in raw.get("watch_paths", [])]),
         recursive=bool(raw.get("recursive", True)),
         include_hidden=bool(raw.get("include_hidden", False)),
         ignore_globs=[str(item) for item in raw.get("ignore_globs", DEFAULT_IGNORE_GLOBS)],

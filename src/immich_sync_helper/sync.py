@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .backends import UploadBackend
-from .config import AppConfig
+from .config import AppConfig, normalize_watch_path
 from .media import is_ignored, is_supported_media
 from .models import FileStatus, RejectReason, UploadAction, UploadCandidate, UploadResult
 from .scanner import scan_roots, snapshot_file, wait_until_stable
@@ -166,7 +166,7 @@ def _matching_root(path: Path, config: AppConfig) -> Path | None:
         resolved = path.absolute()
 
     for raw_root in config.watch_paths:
-        root = Path(raw_root).expanduser().resolve()
+        root = Path(normalize_watch_path(raw_root)).resolve()
         try:
             resolved.relative_to(root)
         except ValueError:
