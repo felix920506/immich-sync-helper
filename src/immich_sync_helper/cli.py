@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import argparse
+import getpass
+import logging
+import signal
+import sys
+import threading
+from pathlib import Path
+
+from .backends import create_backend
+from .config import AppConfig, load_config, resolve_setup_server_url, save_config
+from .credentials import (
+    delete_account_password,
+    delete_api_key,
+    resolve_credentials,
+    set_account_password,
+    set_api_key,
+)
+from .logging_setup import configure_logging
+from .paths import default_config_path
+from .service import LaunchAgentManager
+from .state import StateStore
+from .sync import SyncEngine
+from .watcher import FolderWatcher
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config_path = Path(args.config).expanduser() if args.config else default_config_path()
+
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 2
+
+    try:
+        return int(args.func(args, config_path) or 0)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="immich-sync-helper")
+    parser.add_argument("--config", help="Path to config.toml")
+    subparsers = parser.add_subparsers(dest="command")
+
+    init_parser = subparsers.add_parser("init", help="Create or update the config file")
+    init_parser.add_argument("--server-url")
+    init_parser.add_argument("--watch-path", action="append", dest="watch_paths")
+    init_parser.add_argument("--backend", choices=["api", "cli"], default=None)
+    init_parser.add_argument("--concurrency", type=int)
+    init_parser.set_defaults(func=cmd_init)
+
+    login_parser = subparsers.add_parser("login", help="Store Immich URL and credentials")
+    login_parser.add_argument("--url", required=True, help="Immich server URL, with or without /api")
+    login_parser.add_argument("--api-key", help="Immich API key; preferred for unattended sync")
+    login_parser.add_argument("--email", "--account", dest="email", help="Immich account email")
+    login_parser.add_argument("--password", help="Immich account password; prompts if omitted")
+    login_parser.set_defaults(func=cmd_login)
+
+    logout_parser = subparsers.add_parser("logout", help="Remove stored credentials")
+    logout_parser.set_defaults(func=cmd_logout)
+
+    check_parser = subparsers.add_parser("check", help="Check the configured Immich connection")
+    check_parser.set_defaults(func=cmd_check)
+
+    scan_parser = subparsers.add_parser("scan", help="Run a one-shot scan and upload pass")
+    scan_parser.set_defaults(func=cmd_scan)
+
+    watch_parser = subparsers.add_parser("watch", help="Watch folders and upload continuously")
+    watch_parser.set_defaults(func=cmd_watch)
+
+    gui_parser = subparsers.add_parser("gui", help="Launch the optional desktop GUI")
+    gui_parser.set_defaults(func=cmd_gui)
+
+    service_parser = subparsers.add_parser("service", help="Manage macOS LaunchAgent")
+    service_subparsers = service_parser.add_subparsers(dest="service_command", required=True)
+    service_install = service_subparsers.add_parser("install", help="Install and load LaunchAgent")
+    service_install.add_argument("--no-load", action="store_true", help="Write plist without launchctl bootstrap")
+    service_install.set_defaults(func=cmd_service_install)
+    service_uninstall = service_subparsers.add_parser("uninstall", help="Unload and remove LaunchAgent")
+    service_uninstall.add_argument("--no-unload", action="store_true", help="Remove plist without launchctl bootout")
+    service_uninstall.set_defaults(func=cmd_service_uninstall)
+    service_print = service_subparsers.add_parser("print", help="Print LaunchAgent plist")
+    service_print.set_defaults(func=cmd_service_print)
+
+    return parser
+
+
+def cmd_init(args: argparse.Namespace, config_path: Path) -> int:
+    config = load_config(config_path)
+    if args.server_url is not None:
+        config.server_url = resolve_setup_server_url(args.server_url)
+    if args.watch_paths is not None:
+        config.watch_paths = [str(Path(path).expanduser()) for path in args.watch_paths]
+    if args.backend is not None:
+        config.backend = args.backend
+    if args.concurrency is not None:
+        config.concurrency = max(1, args.concurrency)
+    path = save_config(config, config_path)
+    print(f"Wrote {path}")
+    return 0
+
+
+def cmd_login(args: argparse.Namespace, config_path: Path) -> int:
+    if args.api_key and (args.email or args.password):
+        raise ValueError("use either --api-key or --email/--password, not both")
+    if not args.api_key and not args.email:
+        raise ValueError("provide --api-key or --email")
+
+    config = load_config(config_path)
+    config.server_url = resolve_setup_server_url(args.url)
+
+    if args.api_key:
+        set_api_key(args.api_key)
+        delete_account_password(config.auth_email)
+        config.auth_email = ""
+        save_config(config, config_path)
+        print(f"Stored API key credentials for {config.server_url}")
+        return 0
+
+    password = args.password or getpass.getpass("Immich password: ")
+    if not password:
+        raise ValueError("password cannot be empty")
+    config.auth_email = args.email
+    save_config(config, config_path)
+    delete_api_key()
+    set_account_password(args.email, password)
+    print(f"Stored account credentials for {args.email} at {config.server_url}")
+    return 0
+
+
+def cmd_logout(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    config = load_config(config_path)
+    delete_api_key()
+    delete_account_password(config.auth_email)
+    print("Removed stored credentials")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    config, state, engine, watcher = _build_runtime(
+        config_path, with_watcher=False, require_paths=False
+    )
+    del config, watcher
+    try:
+        print(engine.backend.check_connection())
+    finally:
+        state.close()
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    config, state, engine, watcher = _build_runtime(config_path, with_watcher=False)
+    del config, watcher
+    try:
+        engine.state.reset_in_progress()
+        print(engine.backend.check_connection())
+        changed = engine.initial_scan()
+        processed = 0
+        while True:
+            count = engine.process_once()
+            if count == 0:
+                break
+            processed += count
+        stats = state.stats()
+        print(f"Scan queued {changed} changed files; processed {processed}; stats {stats}")
+    finally:
+        state.close()
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    config, state, engine, watcher = _build_runtime(config_path, with_watcher=True)
+    stop_event = threading.Event()
+
+    def stop(signum, frame):  # noqa: ANN001
+        del signum, frame
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        engine.state.reset_in_progress()
+        print(engine.backend.check_connection())
+        engine.initial_scan()
+        watcher.start()
+        logging.getLogger(__name__).info("watching %s", ", ".join(config.watch_paths))
+        while not stop_event.is_set():
+            processed = engine.tick()
+            if processed == 0:
+                stop_event.wait(0.5)
+    finally:
+        if watcher is not None:
+            watcher.stop()
+        state.close()
+    return 0
+
+
+def cmd_gui(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    from .gui.app import run_gui
+
+    return run_gui(config_path)
+
+
+def cmd_service_install(args: argparse.Namespace, config_path: Path) -> int:
+    manager = LaunchAgentManager()
+    path = manager.install(config_path=config_path, load=not args.no_load)
+    print(f"Installed {path}")
+    return 0
+
+
+def cmd_service_uninstall(args: argparse.Namespace, config_path: Path) -> int:
+    del config_path
+    manager = LaunchAgentManager()
+    path = manager.uninstall(unload=not args.no_unload)
+    print(f"Removed {path}")
+    return 0
+
+
+def cmd_service_print(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    print(LaunchAgentManager().render(config_path=config_path))
+    return 0
+
+
+def _build_runtime(
+    config_path: Path, *, with_watcher: bool, require_paths: bool = True
+) -> tuple[AppConfig, StateStore, SyncEngine, FolderWatcher | None]:
+    config = load_config(config_path)
+    configure_logging(config.log_level)
+    _validate_config(config, require_paths=require_paths)
+    credentials = resolve_credentials(config.auth_email)
+    backend = create_backend(
+        config.backend,
+        server_url=config.normalized_server_url,
+        credentials=credentials,
+    )
+    state = StateStore(config.resolved_state_db)
+    engine = SyncEngine(config, state, backend)
+    watcher = FolderWatcher(config, engine.enqueue_path) if with_watcher else None
+    return config, state, engine, watcher
+
+
+def _validate_config(config: AppConfig, *, require_paths: bool) -> None:
+    if not config.normalized_server_url:
+        raise ValueError("server_url is not configured; run `immich-sync-helper login`")
+    if require_paths and not config.watch_paths:
+        raise ValueError("watch_paths is empty; run `immich-sync-helper init --watch-path PATH`")

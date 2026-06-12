@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from .backends import UploadBackend
+from .config import AppConfig
+from .media import is_ignored, is_supported_media
+from .models import FileStatus, RejectReason, UploadAction, UploadCandidate, UploadResult
+from .scanner import scan_roots, snapshot_file, wait_until_stable
+from .state import StateStore
+
+
+ProgressCallback = Callable[[str, str], None]
+
+
+class SyncEngine:
+    def __init__(
+        self,
+        config: AppConfig,
+        state: StateStore,
+        backend: UploadBackend,
+        *,
+        logger: logging.Logger | None = None,
+        progress: ProgressCallback | None = None,
+    ):
+        self.config = config
+        self.state = state
+        self.backend = backend
+        self.logger = logger or logging.getLogger(__name__)
+        self.progress = progress
+        self.paused = False
+        self._incoming: queue.Queue[Path] = queue.Queue()
+
+    def set_paused(self, paused: bool) -> None:
+        self.paused = paused
+        self._emit("paused" if paused else "resumed", "")
+
+    def enqueue_path(self, path: Path) -> None:
+        self._incoming.put(path)
+
+    def initial_scan(self) -> int:
+        count = 0
+        for snapshot in scan_roots(self.config):
+            if self.state.upsert_snapshot(snapshot):
+                count += 1
+        self._emit("scan-complete", f"{count} changed files")
+        return count
+
+    def drain_incoming(self, *, timeout: float = 0.0, max_events: int = 100) -> int:
+        count = 0
+        first = True
+        while count < max_events:
+            try:
+                path = self._incoming.get(timeout=timeout if first else 0)
+            except queue.Empty:
+                break
+            first = False
+            count += 1
+            self._scan_event_path(path)
+        return count
+
+    def process_once(self) -> int:
+        if self.paused:
+            return 0
+
+        candidates = self.state.next_candidates(self.config.concurrency)
+        if not candidates:
+            return 0
+
+        self.state.mark_uploading(candidates)
+        decisions = self._preflight(candidates)
+        if decisions is None:
+            return len(candidates)
+        processed = 0
+        for candidate in candidates:
+            decision = decisions.get(candidate.local_id)
+            if decision and decision.action == UploadAction.REJECT:
+                self._complete_rejected(candidate, decision.reason)
+                processed += 1
+                continue
+
+            try:
+                result = self.backend.upload(candidate)
+            except Exception as exc:
+                self.state.fail(candidate, str(exc))
+                self.logger.warning("upload failed for %s: %s", candidate.path, exc)
+                self._emit("failed", f"{candidate.path}: {exc}")
+            else:
+                self.state.complete(candidate, result)
+                self._emit(result.status.value, str(candidate.path))
+            processed += 1
+        return processed
+
+    def tick(self) -> int:
+        self.drain_incoming(timeout=0.1)
+        return self.process_once()
+
+    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+        stop_event = stop_event or threading.Event()
+        self.state.reset_in_progress()
+        self._emit("connecting", "")
+        status = self.backend.check_connection()
+        self._emit("connected", status)
+        self.initial_scan()
+
+        while not stop_event.is_set():
+            processed = self.tick()
+            if processed == 0:
+                time.sleep(0.5)
+
+    def _preflight(self, candidates: list[UploadCandidate]):
+        try:
+            return self.backend.preflight(candidates)
+        except Exception as exc:
+            for candidate in candidates:
+                self.state.fail(candidate, f"preflight failed: {exc}")
+            self.logger.warning("preflight failed: %s", exc)
+            self._emit("failed", f"preflight failed: {exc}")
+            return None
+
+    def _complete_rejected(self, candidate: UploadCandidate, reason: RejectReason | None) -> None:
+        if reason == RejectReason.DUPLICATE:
+            result = UploadResult(FileStatus.DUPLICATE, message="duplicate")
+        elif reason == RejectReason.UNSUPPORTED_FORMAT:
+            result = UploadResult(FileStatus.UNSUPPORTED, message="unsupported-format")
+        else:
+            result = UploadResult(FileStatus.FAILED, message=f"rejected: {reason or 'unknown'}")
+        self.state.complete(candidate, result)
+        self._emit(result.status.value, str(candidate.path))
+
+    def _scan_event_path(self, path: Path) -> None:
+        resolved = path.expanduser().resolve()
+        root = _matching_root(resolved, self.config)
+        if root is None:
+            return
+
+        if not resolved.exists() or not resolved.is_file():
+            self.state.mark_missing([resolved])
+            return
+        if is_ignored(resolved, root, self.config.ignore_globs, include_hidden=self.config.include_hidden):
+            return
+        if not is_supported_media(resolved):
+            return
+        if not wait_until_stable(resolved, self.config.settle_seconds):
+            return
+
+        snapshot = snapshot_file(resolved)
+        if snapshot and self.state.upsert_snapshot(snapshot):
+            self._emit("queued", str(resolved))
+
+    def _emit(self, event: str, message: str) -> None:
+        self.logger.info("%s %s", event, message)
+        if self.progress is not None:
+            self.progress(event, message)
+
+
+def _matching_root(path: Path, config: AppConfig) -> Path | None:
+    try:
+        resolved = path.resolve()
+    except FileNotFoundError:
+        resolved = path.absolute()
+
+    for raw_root in config.watch_paths:
+        root = Path(raw_root).expanduser().resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        return root
+    return None

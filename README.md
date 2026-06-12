@@ -1,0 +1,50 @@
+# Immich Sync Helper
+
+Lightweight Python helper for watching local folders and uploading new or changed
+media files to an Immich server.
+
+The project has a shared sync core with two front ends:
+
+- `immich-sync-helper watch` for headless operation.
+- `immich-sync-helper gui` for the optional PySide6 desktop UI.
+
+The first target is macOS. The service integration is isolated behind a
+LaunchAgent manager so other platforms can be added without changing the sync
+engine.
+
+## Development
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install -e ".[gui]"
+.venv/bin/python -m unittest
+```
+
+## Basic Usage
+
+```sh
+immich-sync-helper init --watch-path ~/Pictures/Import
+immich-sync-helper login --url http://localhost:2283 --api-key "$IMMICH_API_KEY"
+immich-sync-helper watch
+```
+
+Server URLs may be entered with or without a scheme. A URL like
+`immich.example.com` is treated as `http://immich.example.com`. During setup,
+`init --server-url` and `login --url` probe `/api/server/version`, follow
+redirects, and save the final reached `/api` URL. Normal sync runs use the saved
+URL directly and do not follow redirects.
+
+If you do not have an API key configured, store account credentials instead:
+
+```sh
+immich-sync-helper login --url http://localhost:2283 --email you@example.com
+```
+
+The password is stored through the system keyring and the direct API backend
+uses Immich `/auth/login` to obtain a bearer token at runtime.
+
+For headless macOS startup:
+
+```sh
+immich-sync-helper service install
+```
