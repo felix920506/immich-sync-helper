@@ -6,7 +6,9 @@ media files to an Immich server.
 The project has a shared sync core with two front ends:
 
 - `immich-sync-helper watch` for headless operation.
-- `immich-sync-helper gui` for the optional PySide6 desktop UI.
+- `immich-sync-helper gui` for the optional PySide6 desktop UI. The GUI opens a
+  separate authentication dialog on startup when credentials are missing or fail
+  validation.
 
 The first target is macOS. The service integration is isolated behind a
 LaunchAgent manager so other platforms can be added without changing the sync

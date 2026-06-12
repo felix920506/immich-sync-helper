@@ -8,12 +8,17 @@ from immich_sync_helper.config import (
     AppConfig,
     load_config,
     normalize_server_url,
+    normalize_watch_path,
+    normalize_watch_paths,
     resolve_setup_server_url,
     save_config,
 )
 from immich_sync_helper.credentials import (
     delete_account_password,
     delete_api_key,
+    get_account_password,
+    get_api_key,
+    ResolvedCredentials,
     resolve_credentials,
     set_account_password,
     set_api_key,
@@ -30,6 +35,8 @@ def run_gui(config_path: Path) -> int:
         from PySide6.QtWidgets import (
             QApplication,
             QComboBox,
+            QDialog,
+            QDialogButtonBox,
             QFileDialog,
             QFormLayout,
             QHBoxLayout,
@@ -47,6 +54,40 @@ def run_gui(config_path: Path) -> int:
         )
     except ImportError as exc:
         raise RuntimeError("Install the GUI extra first: pip install 'immich-sync-helper[gui]'") from exc
+
+    class WatchFolderEdit(QTextEdit):
+        def __init__(self):
+            super().__init__()
+            self.setAcceptDrops(True)
+
+        def dragEnterEvent(self, event) -> None:  # noqa: ANN001, N802
+            if _mime_has_local_directory(event.mimeData()):
+                event.acceptProposedAction()
+                return
+            super().dragEnterEvent(event)
+
+        def dragMoveEvent(self, event) -> None:  # noqa: ANN001, N802
+            if _mime_has_local_directory(event.mimeData()):
+                event.acceptProposedAction()
+                return
+            super().dragMoveEvent(event)
+
+        def dropEvent(self, event) -> None:  # noqa: ANN001, N802
+            folders = _folders_from_mime(event.mimeData())
+            if folders:
+                self.add_watch_paths(folders)
+                event.acceptProposedAction()
+                return
+            super().dropEvent(event)
+
+        def set_watch_paths(self, paths: list[str]) -> None:
+            self.setPlainText("\n".join(normalize_watch_paths(paths)))
+
+        def watch_paths(self) -> list[str]:
+            return normalize_watch_paths(self.toPlainText().splitlines())
+
+        def add_watch_paths(self, paths: list[str]) -> None:
+            self.set_watch_paths([*self.watch_paths(), *paths])
 
     class SyncWorker(QObject):
         status = Signal(str)
@@ -101,6 +142,128 @@ def run_gui(config_path: Path) -> int:
         def set_paused(self, paused: bool) -> None:
             self.paused = paused
 
+    class AuthDialog(QDialog):
+        def __init__(self, path: Path, *, message: str = "", parent=None):
+            super().__init__(parent)
+            self.config_path = path
+            self.connection_status = ""
+            self.setWindowTitle("Immich Authentication")
+            self.setMinimumWidth(520)
+            self._build_ui(message)
+            self._load()
+
+        def _build_ui(self, message: str) -> None:
+            layout = QVBoxLayout(self)
+            if message:
+                self.message = QLabel(message)
+                self.message.setWordWrap(True)
+                layout.addWidget(self.message)
+
+            form = QFormLayout()
+            self.server_url = QLineEdit()
+            self.auth_method = QComboBox()
+            self.auth_method.addItems(["API key", "Account password"])
+            self.api_key = QLineEdit()
+            self.api_key.setEchoMode(QLineEdit.Password)
+            self.api_key.setPlaceholderText("Leave blank to keep the stored API key")
+            self.auth_email = QLineEdit()
+            self.auth_password = QLineEdit()
+            self.auth_password.setEchoMode(QLineEdit.Password)
+            self.auth_password.setPlaceholderText("Leave blank to keep the stored password")
+            form.addRow("Immich URL", self.server_url)
+            form.addRow("Method", self.auth_method)
+            form.addRow("API key", self.api_key)
+            form.addRow("Account email", self.auth_email)
+            form.addRow("Account password", self.auth_password)
+            layout.addLayout(form)
+
+            self.status = QLabel("")
+            self.status.setWordWrap(True)
+            layout.addWidget(self.status)
+
+            self.buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Save
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            self.buttons.accepted.connect(self._save_and_validate)
+            self.buttons.rejected.connect(self.reject)
+            layout.addWidget(self.buttons)
+            self.auth_method.currentIndexChanged.connect(self._update_method_fields)
+
+        def _load(self) -> None:
+            config = load_config(self.config_path)
+            self.server_url.setText(config.server_url)
+            if config.auth_email:
+                self.auth_method.setCurrentText("Account password")
+                self.auth_email.setText(config.auth_email)
+            else:
+                self.auth_method.setCurrentText("API key")
+            self._update_method_fields()
+
+        def _update_method_fields(self) -> None:
+            use_api_key = self.auth_method.currentText() == "API key"
+            self.api_key.setEnabled(use_api_key)
+            self.auth_email.setEnabled(not use_api_key)
+            self.auth_password.setEnabled(not use_api_key)
+
+        def _save_and_validate(self) -> None:
+            try:
+                previous = load_config(self.config_path)
+                config, credentials = self._candidate_config()
+                backend = create_backend(
+                    config.backend,
+                    server_url=config.normalized_server_url,
+                    credentials=credentials,
+                )
+                self.connection_status = backend.check_connection()
+                save_config(config, self.config_path)
+                self._store_credentials(previous, config, credentials)
+            except Exception as exc:
+                self.status.setText(str(exc))
+                return
+
+            self.accept()
+
+        def _candidate_config(self) -> tuple[AppConfig, ResolvedCredentials]:
+            config = load_config(self.config_path)
+            config.server_url = resolve_setup_server_url(self.server_url.text())
+            if not config.server_url:
+                raise ValueError("Immich URL is required")
+
+            if self.auth_method.currentText() == "API key":
+                api_key = self.api_key.text().strip() or get_api_key()
+                if not api_key:
+                    raise ValueError("API key is required")
+                config.auth_email = ""
+                return config, ResolvedCredentials(api_key=api_key)
+
+            email = self.auth_email.text().strip()
+            if not email:
+                raise ValueError("Account email is required")
+            password = self.auth_password.text() or get_account_password(email)
+            if not password:
+                raise ValueError("Account password is required")
+            config.auth_email = email
+            return config, ResolvedCredentials(email=email, password=password)
+
+        def _store_credentials(
+            self,
+            previous: AppConfig,
+            config: AppConfig,
+            credentials: ResolvedCredentials,
+        ) -> None:
+            if credentials.api_key:
+                if self.api_key.text().strip():
+                    set_api_key(self.api_key.text().strip())
+                delete_account_password(previous.auth_email)
+                return
+
+            delete_api_key()
+            if previous.auth_email != config.auth_email:
+                delete_account_password(previous.auth_email)
+            if self.auth_password.text():
+                set_account_password(config.auth_email, self.auth_password.text())
+
     class MainWindow(QMainWindow):
         def __init__(self, path: Path):
             super().__init__()
@@ -114,29 +277,20 @@ def run_gui(config_path: Path) -> int:
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._refresh_recent)
             self.refresh_timer.start(2000)
+            QTimer.singleShot(0, self._ensure_auth_ready)
 
         def _build_ui(self) -> None:
             root = QWidget()
             layout = QVBoxLayout(root)
 
             form = QFormLayout()
-            self.server_url = QLineEdit()
-            self.api_key = QLineEdit()
-            self.api_key.setEchoMode(QLineEdit.Password)
-            self.auth_email = QLineEdit()
-            self.auth_password = QLineEdit()
-            self.auth_password.setEchoMode(QLineEdit.Password)
-            self.paths = QTextEdit()
+            self.paths = WatchFolderEdit()
             self.paths.setFixedHeight(84)
             self.backend = QComboBox()
             self.backend.addItems(["api", "cli"])
             self.concurrency = QSpinBox()
             self.concurrency.setRange(1, 32)
             self.concurrency.setValue(4)
-            form.addRow("Immich URL", self.server_url)
-            form.addRow("API key", self.api_key)
-            form.addRow("Account email", self.auth_email)
-            form.addRow("Account password", self.auth_password)
             form.addRow("Watch folders", self.paths)
             form.addRow("Backend", self.backend)
             form.addRow("Concurrency", self.concurrency)
@@ -144,14 +298,21 @@ def run_gui(config_path: Path) -> int:
 
             buttons = QHBoxLayout()
             self.add_folder = QPushButton("Add Folder")
+            self.connection = QPushButton("Connection")
             self.save = QPushButton("Save")
-            self.test = QPushButton("Test")
             self.start = QPushButton("Start")
             self.pause = QPushButton("Pause")
             self.stop = QPushButton("Stop")
             self.pause.setEnabled(False)
             self.stop.setEnabled(False)
-            for button in [self.add_folder, self.save, self.test, self.start, self.pause, self.stop]:
+            for button in [
+                self.add_folder,
+                self.connection,
+                self.save,
+                self.start,
+                self.pause,
+                self.stop,
+            ]:
                 buttons.addWidget(button)
             layout.addLayout(buttons)
 
@@ -165,72 +326,73 @@ def run_gui(config_path: Path) -> int:
             self.setCentralWidget(root)
 
             self.add_folder.clicked.connect(self._add_folder)
+            self.connection.clicked.connect(lambda: self._open_auth_dialog())
             self.save.clicked.connect(self._save)
-            self.test.clicked.connect(self._test)
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
             self.stop.clicked.connect(self._stop)
 
         def _load(self) -> None:
             config = load_config(self.config_path)
-            self.server_url.setText(config.server_url)
-            self.auth_email.setText(config.auth_email)
-            self.paths.setPlainText("\n".join(config.watch_paths))
+            self.paths.set_watch_paths(config.watch_paths)
             self.backend.setCurrentText(config.backend)
             self.concurrency.setValue(config.concurrency)
 
-        def _config_from_ui(self, *, resolve_url: bool) -> AppConfig:
+        def _config_from_ui(self) -> AppConfig:
             config = load_config(self.config_path)
-            raw_url = self.server_url.text()
-            config.server_url = (
-                resolve_setup_server_url(raw_url) if resolve_url else normalize_server_url(raw_url)
-            )
-            config.auth_email = self.auth_email.text().strip()
-            config.watch_paths = [
-                line.strip()
-                for line in self.paths.toPlainText().splitlines()
-                if line.strip()
-            ]
+            config.server_url = normalize_server_url(config.server_url)
+            config.watch_paths = self.paths.watch_paths()
             config.backend = self.backend.currentText()
             config.concurrency = self.concurrency.value()
             return config
 
-        def _save(self, *, resolve_url: bool = True) -> None:
-            config = self._config_from_ui(resolve_url=resolve_url)
+        def _save(self) -> None:
+            config = self._config_from_ui()
             save_config(config, self.config_path)
-            self.server_url.setText(config.server_url)
-            if self.api_key.text().strip():
-                set_api_key(self.api_key.text().strip())
-                delete_account_password(config.auth_email)
-            elif config.auth_email and self.auth_password.text().strip():
-                delete_api_key()
-                set_account_password(config.auth_email, self.auth_password.text().strip())
             self.status.setText(f"Saved {self.config_path}")
 
         def _add_folder(self) -> None:
             folder = QFileDialog.getExistingDirectory(self, "Add Watch Folder")
             if not folder:
                 return
-            existing = self.paths.toPlainText().splitlines()
-            existing.append(folder)
-            self.paths.setPlainText("\n".join(line for line in existing if line.strip()))
+            self.paths.add_watch_paths([folder])
 
-        def _test(self) -> None:
+        def _ensure_auth_ready(self) -> None:
             try:
-                self._save(resolve_url=True)
                 config = load_config(self.config_path)
+                if not config.normalized_server_url:
+                    self._open_auth_dialog("Configure Immich authentication before syncing.")
+                    return
+                credentials = resolve_credentials(config.auth_email)
+                if not credentials.has_api_key and not credentials.has_password_login:
+                    self._open_auth_dialog("Configure Immich authentication before syncing.")
+                    return
                 backend = create_backend(
                     config.backend,
                     server_url=config.normalized_server_url,
-                    credentials=resolve_credentials(config.auth_email),
+                    credentials=credentials,
                 )
                 self.status.setText(backend.check_connection())
             except Exception as exc:
-                QMessageBox.critical(self, "Connection Failed", str(exc))
+                self._open_auth_dialog(f"Immich authentication failed: {exc}")
+
+        def _open_auth_dialog(self, message: str = "") -> None:
+            dialog = AuthDialog(self.config_path, message=message, parent=self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.status.setText(dialog.connection_status or "Connection saved")
+                return
+
+            config = load_config(self.config_path)
+            credentials = resolve_credentials(config.auth_email)
+            if not config.normalized_server_url or (
+                not credentials.has_api_key and not credentials.has_password_login
+            ):
+                self.status.setText("Authentication required")
 
         def _start(self) -> None:
             try:
-                self._save(resolve_url=False)
+                self._save()
+                self._require_auth_configured()
             except Exception as exc:
                 QMessageBox.critical(self, "Save Failed", str(exc))
                 return
@@ -240,7 +402,7 @@ def run_gui(config_path: Path) -> int:
             self.worker_thread.started.connect(self.worker.run)
             self.worker.progress.connect(self._on_progress)
             self.worker.status.connect(self.status.setText)
-            self.worker.failed.connect(lambda message: QMessageBox.critical(self, "Sync Failed", message))
+            self.worker.failed.connect(self._on_worker_failed)
             self.worker.finished.connect(self.worker_thread.quit)
             self.worker.finished.connect(self.worker.deleteLater)
             self.worker_thread.finished.connect(self.worker_thread.deleteLater)
@@ -250,6 +412,14 @@ def run_gui(config_path: Path) -> int:
             self.pause.setEnabled(True)
             self.stop.setEnabled(True)
             self.status.setText("Starting")
+
+        def _require_auth_configured(self) -> None:
+            config = load_config(self.config_path)
+            credentials = resolve_credentials(config.auth_email)
+            if not config.normalized_server_url:
+                raise ValueError("Immich authentication is not configured")
+            if not credentials.has_api_key and not credentials.has_password_login:
+                raise ValueError("Immich authentication is not configured")
 
         def _pause(self) -> None:
             if self.worker is None:
@@ -271,6 +441,12 @@ def run_gui(config_path: Path) -> int:
             self.pause.setText("Pause")
             self.stop.setEnabled(False)
             self.status.setText("Stopped")
+
+        def _on_worker_failed(self, message: str) -> None:
+            if _looks_like_auth_failure(message):
+                self._open_auth_dialog(f"Immich authentication failed: {message}")
+                return
+            QMessageBox.critical(self, "Sync Failed", message)
 
         def _on_progress(self, event: str, message: str) -> None:
             self.status.setText(f"{event}: {message}" if message else event)
@@ -304,3 +480,36 @@ def run_gui(config_path: Path) -> int:
     window = MainWindow(config_path)
     window.show()
     return app.exec()
+
+
+def _looks_like_auth_failure(message: str) -> bool:
+    lowered = message.lower()
+    markers = [
+        "auth",
+        "credential",
+        "api key",
+        "access token",
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+    ]
+    return any(marker in lowered for marker in markers)
+
+
+def _mime_has_local_directory(mime_data) -> bool:  # noqa: ANN001
+    return bool(_folders_from_mime(mime_data))
+
+
+def _folders_from_mime(mime_data) -> list[str]:  # noqa: ANN001
+    if not mime_data.hasUrls():
+        return []
+
+    folders: list[str] = []
+    for url in mime_data.urls():
+        if not url.isLocalFile():
+            continue
+        path = normalize_watch_path(url.toLocalFile())
+        if path and Path(path).is_dir():
+            folders.append(path)
+    return folders
