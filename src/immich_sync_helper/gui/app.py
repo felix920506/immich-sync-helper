@@ -353,7 +353,7 @@ def run_gui(config_path: Path) -> int:
             self.status_tables: dict[FileStatus, QTableWidget] = {}
             for status in STATUS_TAB_ORDER:
                 table = QTableWidget(0, 4)
-                table.setHorizontalHeaderLabels(["File", "Attempts", "Remote ID", "Error"])
+                table.setHorizontalHeaderLabels(["File", "Attempts", "Remote ID", "Status"])
                 table.horizontalHeader().setStretchLastSection(True)
                 self.status_tables[status] = table
                 self.status_tabs.addTab(table, _status_tab_label(status, 0))
@@ -598,7 +598,7 @@ def run_gui(config_path: Path) -> int:
                         str(record.path),
                         str(record.attempts),
                         record.remote_asset_id or "",
-                        record.last_error or "",
+                        _record_status_text(record),
                     ]
                     for column, value in enumerate(values):
                         table.setItem(row_number, column, QTableWidgetItem(value))
@@ -633,6 +633,14 @@ def _looks_like_auth_failure(message: str) -> bool:
 def _status_tab_label(status: FileStatus, count: int) -> str:
     label = STATUS_TAB_LABELS.get(status, status.value.replace("_", " ").title())
     return f"{label} ({count})"
+
+
+def _record_status_text(record: QueueRecord) -> str:
+    label = STATUS_TAB_LABELS.get(record.status, record.status.value.replace("_", " ").title())
+    detail = (record.last_error or "").strip()
+    if not detail or detail.lower() == label.lower() or detail.lower() == record.status.value.lower():
+        return label
+    return f"{label}: {detail}"
 
 
 def _mime_has_local_directory(mime_data) -> bool:  # noqa: ANN001
