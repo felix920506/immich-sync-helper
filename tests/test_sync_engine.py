@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from immich_sync_helper.config import AppConfig
+from immich_sync_helper.models import (
+    FileStatus,
+    RejectReason,
+    UploadAction,
+    UploadCandidate,
+    UploadDecision,
+    UploadResult,
+)
+from immich_sync_helper.scanner import snapshot_file
+from immich_sync_helper.state import StateStore
+from immich_sync_helper.sync import SyncEngine
+
+
+class SyncEngineTests(unittest.TestCase):
+    def test_process_once_restores_trashed_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.jpg"
+            photo.write_bytes(b"image")
+            store = StateStore(root / "state.sqlite3")
+            try:
+                candidate = _uploaded_candidate(store, photo, "asset-1")
+                store.mark_remote_trashed(["asset-1"])
+                backend = FakeBackend(
+                    decisions={
+                        candidate.local_id: UploadDecision(
+                            candidate.local_id,
+                            UploadAction.REJECT,
+                            asset_id="asset-1",
+                            reason=RejectReason.DUPLICATE,
+                            is_trashed=True,
+                        )
+                    }
+                )
+                engine = SyncEngine(AppConfig(concurrency=1), store, backend)
+
+                self.assertEqual(engine.process_once(), 1)
+
+                self.assertEqual(backend.restore_calls, [["asset-1"]])
+                self.assertEqual(backend.upload_calls, [])
+                recent = store.recent(1)[0]
+                self.assertEqual(recent.status, FileStatus.UPLOADED)
+                self.assertEqual(recent.remote_asset_id, "asset-1")
+            finally:
+                store.close()
+
+    def test_process_once_reuploads_when_remote_trash_was_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.jpg"
+            photo.write_bytes(b"image")
+            store = StateStore(root / "state.sqlite3")
+            try:
+                candidate = _uploaded_candidate(store, photo, "asset-1")
+                store.mark_remote_trashed(["asset-1"])
+                backend = FakeBackend(
+                    decisions={
+                        candidate.local_id: UploadDecision(
+                            candidate.local_id,
+                            UploadAction.ACCEPT,
+                        )
+                    },
+                    upload_asset_id="asset-2",
+                )
+                engine = SyncEngine(AppConfig(concurrency=1), store, backend)
+
+                self.assertEqual(engine.process_once(), 1)
+
+                self.assertEqual(backend.restore_calls, [])
+                self.assertEqual([call.path for call in backend.upload_calls], [photo.resolve()])
+                recent = store.recent(1)[0]
+                self.assertEqual(recent.status, FileStatus.UPLOADED)
+                self.assertEqual(recent.remote_asset_id, "asset-2")
+            finally:
+                store.close()
+
+
+class FakeBackend:
+    def __init__(
+        self,
+        *,
+        decisions: dict[str, UploadDecision],
+        upload_asset_id: str = "asset-uploaded",
+    ):
+        self.decisions = decisions
+        self.upload_asset_id = upload_asset_id
+        self.upload_calls: list[UploadCandidate] = []
+        self.restore_calls: list[list[str]] = []
+
+    def check_connection(self) -> str:
+        return "ok"
+
+    def preflight(self, candidates: list[UploadCandidate]) -> dict[str, UploadDecision]:
+        return {
+            candidate.local_id: self.decisions.get(
+                candidate.local_id,
+                UploadDecision(candidate.local_id, UploadAction.ACCEPT),
+            )
+            for candidate in candidates
+        }
+
+    def upload(self, candidate: UploadCandidate) -> UploadResult:
+        self.upload_calls.append(candidate)
+        return UploadResult(FileStatus.UPLOADED, asset_id=self.upload_asset_id)
+
+    def trash_assets(self, asset_ids: list[str]) -> int:
+        return len(asset_ids)
+
+    def restore_assets(self, asset_ids: list[str]) -> int:
+        self.restore_calls.append(asset_ids)
+        return len(asset_ids)
+
+
+def _uploaded_candidate(store: StateStore, path: Path, asset_id: str) -> UploadCandidate:
+    snapshot = snapshot_file(path)
+    assert snapshot is not None
+    store.upsert_snapshot(snapshot)
+    candidate = store.next_candidates(1)[0]
+    store.complete(candidate, UploadResult(FileStatus.UPLOADED, asset_id=asset_id))
+    return candidate
+
+
+if __name__ == "__main__":
+    unittest.main()

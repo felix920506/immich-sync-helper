@@ -24,11 +24,34 @@ from immich_sync_helper.credentials import (
     set_api_key,
 )
 from immich_sync_helper.logging_setup import configure_logging
-from immich_sync_helper.models import FileStatus, UploadCandidate, UploadResult
+from immich_sync_helper.models import FileStatus, QueueRecord, UploadCandidate, UploadResult
 from immich_sync_helper.scanner import scan_roots
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
 from immich_sync_helper.watcher import FolderWatcher
+
+
+STATUS_TAB_ORDER = [
+    FileStatus.PENDING,
+    FileStatus.UPLOADING,
+    FileStatus.FAILED,
+    FileStatus.REMOTE_TRASHED,
+    FileStatus.UPLOADED,
+    FileStatus.DUPLICATE,
+    FileStatus.UNSUPPORTED,
+    FileStatus.SKIPPED,
+]
+
+STATUS_TAB_LABELS = {
+    FileStatus.PENDING: "Pending",
+    FileStatus.UPLOADING: "Uploading",
+    FileStatus.FAILED: "Failed",
+    FileStatus.REMOTE_TRASHED: "Remote Trashed",
+    FileStatus.UPLOADED: "Uploaded",
+    FileStatus.DUPLICATE: "Duplicate",
+    FileStatus.UNSUPPORTED: "Unsupported",
+    FileStatus.SKIPPED: "Skipped",
+}
 
 
 def run_gui(config_path: Path) -> int:
@@ -48,6 +71,7 @@ def run_gui(config_path: Path) -> int:
             QMessageBox,
             QPushButton,
             QSpinBox,
+            QTabWidget,
             QTableWidget,
             QTableWidgetItem,
             QTextEdit,
@@ -277,8 +301,9 @@ def run_gui(config_path: Path) -> int:
             self._build_ui()
             self._load()
             self.refresh_timer = QTimer(self)
-            self.refresh_timer.timeout.connect(self._refresh_recent)
+            self.refresh_timer.timeout.connect(self._refresh_status_tabs)
             self.refresh_timer.start(2000)
+            self._refresh_status_tabs()
             QTimer.singleShot(0, self._ensure_auth_ready)
 
         def _build_ui(self) -> None:
@@ -323,10 +348,16 @@ def run_gui(config_path: Path) -> int:
             self.status = QLabel("Idle")
             layout.addWidget(self.status)
 
-            self.table = QTableWidget(0, 5)
-            self.table.setHorizontalHeaderLabels(["Status", "File", "Attempts", "Remote ID", "Error"])
-            self.table.horizontalHeader().setStretchLastSection(True)
-            layout.addWidget(self.table, stretch=1)
+            self.status_tabs = QTabWidget()
+            self.status_tabs.setTabPosition(QTabWidget.TabPosition.South)
+            self.status_tables: dict[FileStatus, QTableWidget] = {}
+            for status in STATUS_TAB_ORDER:
+                table = QTableWidget(0, 4)
+                table.setHorizontalHeaderLabels(["File", "Attempts", "Remote ID", "Error"])
+                table.horizontalHeader().setStretchLastSection(True)
+                self.status_tables[status] = table
+                self.status_tabs.addTab(table, _status_tab_label(status, 0))
+            layout.addWidget(self.status_tabs, stretch=1)
             self.setCentralWidget(root)
 
             self.add_folder.clicked.connect(self._add_folder)
@@ -425,7 +456,7 @@ def run_gui(config_path: Path) -> int:
                 return
 
             self.status.setText(f"Moved {moved} remote asset(s) to Immich trash")
-            self._refresh_recent()
+            self._refresh_status_tabs()
 
         def _scan_trash_candidates(
             self,
@@ -541,27 +572,38 @@ def run_gui(config_path: Path) -> int:
 
         def _on_progress(self, event: str, message: str) -> None:
             self.status.setText(f"{event}: {message}" if message else event)
-            self._refresh_recent()
+            self._refresh_status_tabs()
 
-        def _refresh_recent(self) -> None:
+        def _refresh_status_tabs(self) -> None:
             try:
                 config = load_config(self.config_path)
                 state = StateStore(config.resolved_state_db)
-                rows = state.recent(50)
-                state.close()
+                try:
+                    rows_by_status = state.records_by_status()
+                finally:
+                    state.close()
             except Exception:
                 return
-            self.table.setRowCount(len(rows))
-            for row_number, record in enumerate(rows):
-                values = [
-                    record.status.value,
-                    str(record.path),
-                    str(record.attempts),
-                    record.remote_asset_id or "",
-                    record.last_error or "",
-                ]
-                for column, value in enumerate(values):
-                    self.table.setItem(row_number, column, QTableWidgetItem(value))
+            for index, status in enumerate(STATUS_TAB_ORDER):
+                rows = rows_by_status.get(status, [])
+                self.status_tabs.setTabText(index, _status_tab_label(status, len(rows)))
+                self._refresh_status_table(self.status_tables[status], rows)
+
+        def _refresh_status_table(self, table: QTableWidget, rows: list[QueueRecord]) -> None:
+            table.setUpdatesEnabled(False)
+            try:
+                table.setRowCount(len(rows))
+                for row_number, record in enumerate(rows):
+                    values = [
+                        str(record.path),
+                        str(record.attempts),
+                        record.remote_asset_id or "",
+                        record.last_error or "",
+                    ]
+                    for column, value in enumerate(values):
+                        table.setItem(row_number, column, QTableWidgetItem(value))
+            finally:
+                table.setUpdatesEnabled(True)
 
         def closeEvent(self, event) -> None:  # noqa: ANN001, N802
             self._stop()
@@ -586,6 +628,11 @@ def _looks_like_auth_failure(message: str) -> bool:
         "forbidden",
     ]
     return any(marker in lowered for marker in markers)
+
+
+def _status_tab_label(status: FileStatus, count: int) -> str:
+    label = STATUS_TAB_LABELS.get(status, status.value.replace("_", " ").title())
+    return f"{label} ({count})"
 
 
 def _mime_has_local_directory(mime_data) -> bool:  # noqa: ANN001

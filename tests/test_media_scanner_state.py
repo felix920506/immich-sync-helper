@@ -97,6 +97,26 @@ class MediaScannerStateTests(unittest.TestCase):
                 self.assertEqual(recent[watched_file.resolve()].status, FileStatus.REMOTE_TRASHED)
                 self.assertIsNone(recent[watched_file.resolve()].remote_asset_id)
                 self.assertEqual(recent[outside_file.resolve()].remote_asset_id, "asset-outside")
+                candidates = store.next_candidates(10)
+                self.assertEqual([candidate.path for candidate in candidates], [watched_file.resolve()])
+            finally:
+                store.close()
+
+    def test_records_by_status_is_not_limited_to_recent_fifty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StateStore(root / "state.sqlite3")
+            try:
+                for index in range(60):
+                    path = root / f"photo-{index}.jpg"
+                    path.write_bytes(f"image-{index}".encode("utf-8"))
+                    snapshot = snapshot_file(path)
+                    self.assertIsNotNone(snapshot)
+                    store.upsert_snapshot(snapshot)
+
+                self.assertEqual(len(store.recent(50)), 50)
+                grouped = store.records_by_status()
+                self.assertEqual(len(grouped[FileStatus.PENDING]), 60)
             finally:
                 store.close()
 

@@ -148,7 +148,7 @@ class StateStore:
             """
             SELECT path, size, mtime_ns, ctime_ns, sha1, attempts
               FROM files
-             WHERE status IN (?, ?)
+             WHERE status IN (?, ?, ?)
                AND attempts < ?
                AND next_attempt_at <= ?
              ORDER BY updated_at ASC
@@ -157,6 +157,7 @@ class StateStore:
             (
                 FileStatus.PENDING.value,
                 FileStatus.FAILED.value,
+                FileStatus.REMOTE_TRASHED.value,
                 max_attempts,
                 time.time(),
                 limit,
@@ -240,6 +241,14 @@ class StateStore:
             (limit,),
         ).fetchall()
         return [self._row_to_record(row) for row in rows]
+
+    def records_by_status(self) -> dict[FileStatus, list[QueueRecord]]:
+        rows = self._db.execute("SELECT * FROM files ORDER BY updated_at DESC").fetchall()
+        grouped = {status: [] for status in FileStatus}
+        for row in rows:
+            record = self._row_to_record(row)
+            grouped[record.status].append(record)
+        return grouped
 
     def all_paths(self) -> set[Path]:
         rows = self._db.execute("SELECT path FROM files").fetchall()

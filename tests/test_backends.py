@@ -47,6 +47,8 @@ class BackendTests(unittest.TestCase):
                         ]
                     }
                 )
+            if method == "POST" and url.endswith("/trash/restore/assets"):
+                return FakeResponse({"count": 2})
             if method == "DELETE" and url.endswith("/assets"):
                 return FakeResponse({})
             if url.endswith("/assets"):
@@ -98,6 +100,11 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(delete_call[0], "DELETE")
         self.assertEqual(delete_call[1], "http://example/api/assets")
         self.assertEqual(delete_call[2]["json"], {"ids": ["asset-1", "asset-2"], "force": False})
+        self.assertEqual(backend.restore_assets(["asset-1", "asset-1", "asset-2"]), 2)
+        restore_call = calls[-1]
+        self.assertEqual(restore_call[0], "POST")
+        self.assertEqual(restore_call[1], "http://example/api/trash/restore/assets")
+        self.assertEqual(restore_call[2]["json"], {"ids": ["asset-1", "asset-2"]})
 
     def test_api_backend_device_id_falls_back_when_hostname_is_empty(self) -> None:
         with mock.patch("immich_sync_helper.backends.api.socket.gethostname", return_value=""):

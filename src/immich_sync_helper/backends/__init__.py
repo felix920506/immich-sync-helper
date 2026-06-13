@@ -19,6 +19,9 @@ class UploadBackend(Protocol):
     def trash_assets(self, asset_ids: list[str]) -> int:
         """Move remote assets to trash and return the number requested."""
 
+    def restore_assets(self, asset_ids: list[str]) -> int:
+        """Restore remote assets from trash and return the number requested."""
+
 
 def create_backend(
     kind: str,

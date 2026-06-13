@@ -80,6 +80,10 @@ class SyncEngine:
         for candidate in candidates:
             decision = decisions.get(candidate.local_id)
             if decision and decision.action == UploadAction.REJECT:
+                if decision.reason == RejectReason.DUPLICATE and decision.is_trashed:
+                    self._restore_trashed_duplicate(candidate, decision.asset_id)
+                    processed += 1
+                    continue
                 self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
                 processed += 1
                 continue
@@ -136,6 +140,23 @@ class SyncEngine:
             result = UploadResult(FileStatus.UNSUPPORTED, message="unsupported-format")
         else:
             result = UploadResult(FileStatus.FAILED, message=f"rejected: {reason or 'unknown'}")
+        self.state.complete(candidate, result)
+        self._emit(result.status.value, str(candidate.path))
+
+    def _restore_trashed_duplicate(self, candidate: UploadCandidate, asset_id: str | None) -> None:
+        if not asset_id:
+            message = "trashed duplicate is missing a remote asset id"
+            self.state.fail(candidate, message)
+            self._emit("failed", f"{candidate.path}: {message}")
+            return
+        try:
+            self.backend.restore_assets([asset_id])
+        except Exception as exc:
+            self.state.fail(candidate, f"restore from trash failed: {exc}")
+            self.logger.warning("restore failed for %s: %s", candidate.path, exc)
+            self._emit("failed", f"{candidate.path}: restore from trash failed: {exc}")
+            return
+        result = UploadResult(FileStatus.UPLOADED, asset_id=asset_id, message="restored-from-trash")
         self.state.complete(candidate, result)
         self._emit(result.status.value, str(candidate.path))
 

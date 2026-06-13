@@ -56,6 +56,10 @@ class ImmichCliBackend:
         del asset_ids
         raise RuntimeError("Moving remote assets to trash requires the direct API backend")
 
+    def restore_assets(self, asset_ids: list[str]) -> int:
+        del asset_ids
+        raise RuntimeError("Restoring remote assets from trash requires the direct API backend")
+
     def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["IMMICH_INSTANCE_URL"] = self.server_url
