@@ -19,6 +19,24 @@ from immich_sync_helper.sync import SyncEngine
 
 
 class SyncEngineTests(unittest.TestCase):
+    def test_set_paused_only_emits_when_state_changes(self) -> None:
+        events: list[tuple[str, str]] = []
+        engine = SyncEngine(
+            AppConfig(),
+            state=None,  # type: ignore[arg-type]
+            backend=FakeBackend(decisions={}),
+            progress=lambda event, message: events.append((event, message)),
+        )
+
+        engine.set_paused(False)
+        engine.set_paused(False)
+        engine.set_paused(True)
+        engine.set_paused(True)
+        engine.set_paused(False)
+        engine.set_paused(False)
+
+        self.assertEqual(events, [("paused", ""), ("resumed", "")])
+
     def test_process_once_restores_trashed_duplicate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

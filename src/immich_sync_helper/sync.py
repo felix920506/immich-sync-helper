@@ -37,6 +37,8 @@ class SyncEngine:
         self._incoming: queue.Queue[Path] = queue.Queue()
 
     def set_paused(self, paused: bool) -> None:
+        if self.paused == paused:
+            return
         self.paused = paused
         self._emit("paused" if paused else "resumed", "")
 
