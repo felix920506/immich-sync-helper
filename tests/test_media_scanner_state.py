@@ -120,6 +120,24 @@ class MediaScannerStateTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_state_clear_removes_all_file_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.jpg"
+            photo.write_bytes(b"image")
+
+            store = StateStore(root / "state.sqlite3")
+            try:
+                snapshot = snapshot_file(photo)
+                self.assertIsNotNone(snapshot)
+                store.upsert_snapshot(snapshot)
+
+                self.assertEqual(store.clear(), 1)
+                self.assertEqual(store.stats(), {})
+                self.assertEqual(store.records_by_status()[FileStatus.PENDING], [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,6 +229,11 @@ class StateStore:
         self._db.commit()
         return int(cursor.rowcount)
 
+    def clear(self) -> int:
+        cursor = self._db.execute("DELETE FROM files")
+        self._db.commit()
+        return int(cursor.rowcount)
+
     def stats(self) -> dict[str, int]:
         rows = self._db.execute(
             "SELECT status, COUNT(*) AS count FROM files GROUP BY status"
