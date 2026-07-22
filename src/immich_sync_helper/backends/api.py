@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import socket
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ class ImmichApiBackend:
         self.credentials = credentials or ResolvedCredentials(api_key=api_key)
         self.timeout = timeout
         self._access_token: str | None = None
+        self._login_lock = threading.Lock()
 
     def check_connection(self) -> str:
         version = self._request("GET", "/server/version", authenticated=False).json()
@@ -137,22 +139,25 @@ class ImmichApiBackend:
         return {"Authorization": f"Bearer {token}"}
 
     def _login(self) -> str:
-        if not self.credentials.email or not self.credentials.password:
-            raise RuntimeError("No Immich auth configured")
-        response = self._request(
-            "POST",
-            "/auth/login",
-            authenticated=False,
-            json={
-                "email": self.credentials.email,
-                "password": self.credentials.password,
-            },
-        ).json()
-        token = response.get("accessToken")
-        if not token:
-            raise RuntimeError("Immich login did not return an access token")
-        self._access_token = str(token)
-        return self._access_token
+        with self._login_lock:
+            if self._access_token is not None:
+                return self._access_token
+            if not self.credentials.email or not self.credentials.password:
+                raise RuntimeError("No Immich auth configured")
+            response = self._request(
+                "POST",
+                "/auth/login",
+                authenticated=False,
+                json={
+                    "email": self.credentials.email,
+                    "password": self.credentials.password,
+                },
+            ).json()
+            token = response.get("accessToken")
+            if not token:
+                raise RuntimeError("Immich login did not return an access token")
+            self._access_token = str(token)
+            return self._access_token
 
 
 def _guess_content_type(path: Path) -> str:

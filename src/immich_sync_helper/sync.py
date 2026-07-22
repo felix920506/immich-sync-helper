@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .backends import UploadBackend
@@ -35,12 +36,30 @@ class SyncEngine:
         self.progress = progress
         self.paused = False
         self._incoming: queue.Queue[Path] = queue.Queue()
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_workers = 0
 
     def set_paused(self, paused: bool) -> None:
         if self.paused == paused:
             return
         self.paused = paused
         self._emit("paused" if paused else "resumed", "")
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def _upload_executor(self) -> ThreadPoolExecutor:
+        workers = max(1, self.config.concurrency)
+        if self._executor is None or self._executor_workers != workers:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+            self._executor = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="upload-worker"
+            )
+            self._executor_workers = workers
+        return self._executor
 
     def enqueue_path(self, path: Path) -> None:
         self._incoming.put(path)
@@ -78,6 +97,8 @@ class SyncEngine:
         decisions = self._preflight(candidates)
         if decisions is None:
             return len(candidates)
+
+        to_upload: list[UploadCandidate] = []
         processed = 0
         for candidate in candidates:
             decision = decisions.get(candidate.local_id)
@@ -89,9 +110,19 @@ class SyncEngine:
                 self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
                 processed += 1
                 continue
+            to_upload.append(candidate)
 
+        if not to_upload:
+            return processed
+
+        executor = self._upload_executor()
+        futures = {
+            executor.submit(self.backend.upload, candidate): candidate for candidate in to_upload
+        }
+        for future in as_completed(futures):
+            candidate = futures[future]
             try:
-                result = self.backend.upload(candidate)
+                result = future.result()
             except Exception as exc:
                 self.state.fail(candidate, str(exc))
                 self.logger.warning("upload failed for %s: %s", candidate.path, exc)
@@ -114,10 +145,13 @@ class SyncEngine:
         self._emit("connected", status)
         self.initial_scan()
 
-        while not stop_event.is_set():
-            processed = self.tick()
-            if processed == 0:
-                time.sleep(0.5)
+        try:
+            while not stop_event.is_set():
+                processed = self.tick()
+                if processed == 0:
+                    time.sleep(0.5)
+        finally:
+            self.close()
 
     def _preflight(self, candidates: list[UploadCandidate]):
         try:

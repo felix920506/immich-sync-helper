@@ -131,6 +131,7 @@ def run_gui(config_path: Path) -> int:
         def run(self) -> None:
             state = None
             watcher = None
+            engine = None
             try:
                 config = load_config(self.config_path)
                 configure_logging(config.log_level)
@@ -156,6 +157,8 @@ def run_gui(config_path: Path) -> int:
             finally:
                 if watcher is not None:
                     watcher.stop()
+                if engine is not None:
+                    engine.close()
                 if state is not None:
                     state.close()
                 self.finished.emit()
