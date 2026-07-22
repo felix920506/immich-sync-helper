@@ -115,10 +115,27 @@ class SyncEngine:
                     self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
                 processed += 1
                 continue
-            future = executor.submit(self.backend.upload, candidate)
+            future = executor.submit(
+                self.backend.upload, candidate, on_progress=self._make_progress_reporter(candidate)
+            )
             self._inflight[future] = candidate
 
         return processed
+
+    def _make_progress_reporter(self, candidate: UploadCandidate) -> Callable[[int, int], None]:
+        path = str(candidate.path)
+        last_emit = 0.0
+        min_interval = 0.2
+
+        def report(sent: int, total: int) -> None:
+            nonlocal last_emit
+            now = time.time()
+            if sent < total and now - last_emit < min_interval:
+                return
+            last_emit = now
+            self._emit("progress", f"{path}\t{sent}\t{total}")
+
+        return report
 
     def _reap_completed(self) -> int:
         if not self._inflight:
@@ -223,7 +240,8 @@ class SyncEngine:
             self._emit("queued", str(resolved))
 
     def _emit(self, event: str, message: str) -> None:
-        self.logger.info("%s %s", event, message)
+        if event != "progress":
+            self.logger.info("%s %s", event, message)
         if self.progress is not None:
             self.progress(event, message)
 

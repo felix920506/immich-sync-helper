@@ -59,6 +59,7 @@ def run_gui(config_path: Path) -> int:
         from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
         from PySide6.QtWidgets import (
             QApplication,
+            QCheckBox,
             QComboBox,
             QDialog,
             QDialogButtonBox,
@@ -299,6 +300,7 @@ def run_gui(config_path: Path) -> int:
             self.config_path = path
             self.worker_thread: QThread | None = None
             self.worker: SyncWorker | None = None
+            self._upload_progress: dict[str, tuple[int, int]] = {}
             self.setWindowTitle("Immich Sync Helper")
             self.resize(920, 640)
             self._build_ui()
@@ -331,6 +333,7 @@ def run_gui(config_path: Path) -> int:
             self.connection = QPushButton("Connection")
             self.save = QPushButton("Save")
             self.trash_remote = QPushButton("Trash Remote")
+            self.reset = QPushButton("Reset")
             self.start = QPushButton("Start")
             self.pause = QPushButton("Pause")
             self.stop = QPushButton("Stop")
@@ -341,6 +344,7 @@ def run_gui(config_path: Path) -> int:
                 self.connection,
                 self.save,
                 self.trash_remote,
+                self.reset,
                 self.start,
                 self.pause,
                 self.stop,
@@ -367,6 +371,7 @@ def run_gui(config_path: Path) -> int:
             self.connection.clicked.connect(lambda: self._open_auth_dialog())
             self.save.clicked.connect(self._save)
             self.trash_remote.clicked.connect(self._trash_remote_watch_assets)
+            self.reset.clicked.connect(self._reset)
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
             self.stop.clicked.connect(self._stop)
@@ -461,6 +466,45 @@ def run_gui(config_path: Path) -> int:
             self.status.setText(f"Moved {moved} remote asset(s) to Immich trash")
             self._refresh_status_tabs()
 
+        def _reset(self) -> None:
+            if self.worker is not None:
+                QMessageBox.information(
+                    self,
+                    "Sync Running",
+                    "Stop the current sync before resetting.",
+                )
+                return
+
+            confirm = QMessageBox(self)
+            confirm.setIcon(QMessageBox.Icon.Warning)
+            confirm.setWindowTitle("Reset Immich Sync Helper")
+            confirm.setText("Clear saved settings and local sync history?")
+            confirm.setInformativeText("Local files and Immich assets will not be changed.")
+            keep_credentials = QCheckBox("Keep Immich URL and stored credentials")
+            confirm.setCheckBox(keep_credentials)
+            confirm.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+            )
+            confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if confirm.exec() != QMessageBox.StandardButton.Yes:
+                return
+
+            try:
+                cleared = reset_app_state(
+                    self.config_path,
+                    clear_credentials=not keep_credentials.isChecked(),
+                )
+            except Exception as exc:
+                QMessageBox.critical(self, "Reset Failed", str(exc))
+                return
+
+            self._load()
+            self._refresh_status_tabs()
+            credentials_status = " Credentials kept." if keep_credentials.isChecked() else ""
+            self.status.setText(
+                f"Reset complete. Cleared {cleared} local sync record(s).{credentials_status}"
+            )
+
         def _scan_trash_candidates(
             self,
             config: AppConfig,
@@ -534,6 +578,7 @@ def run_gui(config_path: Path) -> int:
             self.worker_thread.finished.connect(self._worker_done)
             self.worker_thread.start()
             self.start.setEnabled(False)
+            self.reset.setEnabled(False)
             self.pause.setEnabled(True)
             self.stop.setEnabled(True)
             self.status.setText("Starting")
@@ -561,7 +606,9 @@ def run_gui(config_path: Path) -> int:
         def _worker_done(self) -> None:
             self.worker = None
             self.worker_thread = None
+            self._upload_progress.clear()
             self.start.setEnabled(True)
+            self.reset.setEnabled(True)
             self.pause.setEnabled(False)
             self.pause.setText("Pause")
             self.stop.setEnabled(False)
@@ -574,8 +621,32 @@ def run_gui(config_path: Path) -> int:
             QMessageBox.critical(self, "Sync Failed", message)
 
         def _on_progress(self, event: str, message: str) -> None:
+            if event == "progress":
+                self._on_upload_progress(message)
+                return
             self.status.setText(f"{event}: {message}" if message else event)
             self._refresh_status_tabs()
+
+        def _on_upload_progress(self, message: str) -> None:
+            path, _, rest = message.partition("\t")
+            sent_text, _, total_text = rest.partition("\t")
+            try:
+                sent, total = int(sent_text), int(total_text)
+            except ValueError:
+                return
+            self._upload_progress[path] = (sent, total)
+            self._update_progress_row(path, sent, total)
+
+        def _update_progress_row(self, path: str, sent: int, total: int) -> None:
+            table = self.status_tables.get(FileStatus.UPLOADING)
+            if table is None:
+                return
+            percent = int(sent * 100 / total) if total else 0
+            for row_number in range(table.rowCount()):
+                item = table.item(row_number, 0)
+                if item is not None and item.text() == path:
+                    table.setItem(row_number, 3, QTableWidgetItem(f"Uploading ({percent}%)"))
+                    return
 
         def _refresh_status_tabs(self) -> None:
             try:
@@ -587,6 +658,12 @@ def run_gui(config_path: Path) -> int:
                     state.close()
             except Exception:
                 return
+            uploading_paths = {str(record.path) for record in rows_by_status.get(FileStatus.UPLOADING, [])}
+            self._upload_progress = {
+                path: progress
+                for path, progress in self._upload_progress.items()
+                if path in uploading_paths
+            }
             for index, status in enumerate(STATUS_TAB_ORDER):
                 rows = rows_by_status.get(status, [])
                 self.status_tabs.setTabText(index, _status_tab_label(status, len(rows)))
@@ -597,11 +674,18 @@ def run_gui(config_path: Path) -> int:
             try:
                 table.setRowCount(len(rows))
                 for row_number, record in enumerate(rows):
+                    status_text = _record_status_text(record)
+                    if record.status == FileStatus.UPLOADING:
+                        progress = self._upload_progress.get(str(record.path))
+                        if progress:
+                            sent, total = progress
+                            percent = int(sent * 100 / total) if total else 0
+                            status_text = f"Uploading ({percent}%)"
                     values = [
                         str(record.path),
                         str(record.attempts),
                         record.remote_asset_id or "",
-                        _record_status_text(record),
+                        status_text,
                     ]
                     for column, value in enumerate(values):
                         table.setItem(row_number, column, QTableWidgetItem(value))
@@ -616,6 +700,32 @@ def run_gui(config_path: Path) -> int:
     window = MainWindow(config_path)
     window.show()
     return app.exec()
+
+
+def reset_app_state(config_path: Path, *, clear_credentials: bool = True) -> int:
+    try:
+        previous = load_config(config_path)
+    except Exception:
+        previous = AppConfig()
+
+    state = StateStore(previous.resolved_state_db)
+    try:
+        cleared = state.clear()
+    finally:
+        state.close()
+
+    if clear_credentials:
+        delete_api_key()
+        delete_account_password(previous.auth_email)
+        next_config = AppConfig(state_db=previous.state_db)
+    else:
+        next_config = AppConfig(
+            server_url=previous.server_url,
+            auth_email=previous.auth_email,
+            state_db=previous.state_db,
+        )
+    save_config(next_config, config_path)
+    return cleared
 
 
 def _looks_like_auth_failure(message: str) -> bool:

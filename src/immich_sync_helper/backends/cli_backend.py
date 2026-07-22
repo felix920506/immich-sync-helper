@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+from typing import Any
 
 from immich_sync_helper.models import (
     FileStatus,
@@ -31,7 +32,8 @@ class ImmichCliBackend:
             for candidate in candidates
         }
 
-    def upload(self, candidate: UploadCandidate) -> UploadResult:
+    def upload(self, candidate: UploadCandidate, on_progress: Any = None) -> UploadResult:
+        del on_progress  # the CLI does not report streaming byte progress
         self._ensure_executable()
         completed = self._run(
             [

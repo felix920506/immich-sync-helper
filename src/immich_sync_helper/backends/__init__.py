@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol
 
 from immich_sync_helper.credentials import ResolvedCredentials
 from immich_sync_helper.models import UploadCandidate, UploadDecision, UploadResult
+
+UploadProgressCallback = Callable[[int, int], None]
 
 
 class UploadBackend(Protocol):
@@ -13,8 +16,12 @@ class UploadBackend(Protocol):
     def preflight(self, candidates: list[UploadCandidate]) -> dict[str, UploadDecision]:
         """Return upload decisions keyed by local candidate id."""
 
-    def upload(self, candidate: UploadCandidate) -> UploadResult:
-        """Upload one candidate and return its terminal upload result."""
+    def upload(
+        self,
+        candidate: UploadCandidate,
+        on_progress: UploadProgressCallback | None = None,
+    ) -> UploadResult:
+        """Upload one candidate, reporting (bytes_sent, total_bytes), and return its result."""
 
     def trash_assets(self, asset_ids: list[str]) -> int:
         """Move remote assets to trash and return the number requested."""

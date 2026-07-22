@@ -137,8 +137,10 @@ class FakeBackend:
             for candidate in candidates
         }
 
-    def upload(self, candidate: UploadCandidate) -> UploadResult:
+    def upload(self, candidate: UploadCandidate, on_progress=None) -> UploadResult:
         self.upload_calls.append(candidate)
+        if on_progress is not None:
+            on_progress(candidate.size, candidate.size)
         return UploadResult(FileStatus.UPLOADED, asset_id=self.upload_asset_id)
 
     def trash_assets(self, asset_ids: list[str]) -> int:

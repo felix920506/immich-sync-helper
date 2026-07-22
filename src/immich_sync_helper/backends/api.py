@@ -4,7 +4,7 @@ import re
 import socket
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from immich_sync_helper.credentials import ResolvedCredentials
 from immich_sync_helper.models import (
@@ -16,6 +16,25 @@ from immich_sync_helper.models import (
     UploadResult,
 )
 from immich_sync_helper.timestamps import upload_timestamps
+
+
+class _ProgressReader:
+    """Wraps a binary file object, reporting bytes read as httpx streams it."""
+
+    def __init__(self, fileobj: BinaryIO, total: int, on_progress: Any) -> None:
+        self._fileobj = fileobj
+        self._total = total
+        self._on_progress = on_progress
+        self._sent = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._fileobj.read(size)
+        self._sent += len(chunk)
+        self._on_progress(self._sent, self._total)
+        return chunk
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fileobj, name)
 
 
 class ImmichApiBackend:
@@ -74,7 +93,11 @@ class ImmichApiBackend:
             )
         return decisions
 
-    def upload(self, candidate: UploadCandidate) -> UploadResult:
+    def upload(
+        self,
+        candidate: UploadCandidate,
+        on_progress: Any = None,
+    ) -> UploadResult:
         file_created_at, file_modified_at = upload_timestamps(
             candidate.path,
             created_ns=candidate.ctime_ns,
@@ -89,7 +112,10 @@ class ImmichApiBackend:
         }
         mime_type = _guess_content_type(candidate.path)
         with candidate.path.open("rb") as asset:
-            files = {"assetData": (candidate.filename, asset, mime_type)}
+            upload_source: Any = asset
+            if on_progress is not None:
+                upload_source = _ProgressReader(asset, candidate.size, on_progress)
+            files = {"assetData": (candidate.filename, upload_source, mime_type)}
             response = self._request("POST", "/assets", data=data, files=files)
 
         payload = response.json()
