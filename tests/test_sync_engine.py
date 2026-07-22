@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -89,7 +90,7 @@ class SyncEngineTests(unittest.TestCase):
                 )
                 engine = SyncEngine(AppConfig(concurrency=1), store, backend)
 
-                self.assertEqual(engine.process_once(), 1)
+                self.assertEqual(_run_until_processed(engine, 1), 1)
 
                 self.assertEqual(backend.restore_calls, [])
                 self.assertEqual([call.path for call in backend.upload_calls], [photo.resolve()])
@@ -97,7 +98,19 @@ class SyncEngineTests(unittest.TestCase):
                 self.assertEqual(recent.status, FileStatus.UPLOADED)
                 self.assertEqual(recent.remote_asset_id, "asset-2")
             finally:
+                engine.close()
                 store.close()
+
+
+def _run_until_processed(engine: SyncEngine, expected: int, *, timeout: float = 2.0) -> int:
+    deadline = time.time() + timeout
+    total = 0
+    while time.time() < deadline:
+        total += engine.process_once()
+        if total >= expected:
+            return total
+        time.sleep(0.01)
+    return total
 
 
 class FakeBackend:

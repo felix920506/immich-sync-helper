@@ -5,7 +5,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from .backends import UploadBackend
@@ -38,6 +38,7 @@ class SyncEngine:
         self._incoming: queue.Queue[Path] = queue.Queue()
         self._executor: ThreadPoolExecutor | None = None
         self._executor_workers = 0
+        self._inflight: dict[Future, UploadCandidate] = {}
 
     def set_paused(self, paused: bool) -> None:
         if self.paused == paused:
@@ -49,6 +50,7 @@ class SyncEngine:
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
+        self._inflight.clear()
 
     def _upload_executor(self) -> ThreadPoolExecutor:
         workers = max(1, self.config.concurrency)
@@ -86,41 +88,45 @@ class SyncEngine:
         return count
 
     def process_once(self) -> int:
+        processed = self._reap_completed()
         if self.paused:
-            return 0
+            return processed
 
-        candidates = self.state.next_candidates(self.config.concurrency)
+        free_slots = self.config.concurrency - len(self._inflight)
+        if free_slots <= 0:
+            return processed
+
+        candidates = self.state.next_candidates(free_slots)
         if not candidates:
-            return 0
+            return processed
 
         self.state.mark_uploading(candidates)
         decisions = self._preflight(candidates)
         if decisions is None:
-            return len(candidates)
+            return processed + len(candidates)
 
-        to_upload: list[UploadCandidate] = []
-        processed = 0
+        executor = self._upload_executor()
         for candidate in candidates:
             decision = decisions.get(candidate.local_id)
             if decision and decision.action == UploadAction.REJECT:
                 if decision.reason == RejectReason.DUPLICATE and decision.is_trashed:
                     self._restore_trashed_duplicate(candidate, decision.asset_id)
-                    processed += 1
-                    continue
-                self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
+                else:
+                    self._complete_rejected(candidate, decision.reason, asset_id=decision.asset_id)
                 processed += 1
                 continue
-            to_upload.append(candidate)
+            future = executor.submit(self.backend.upload, candidate)
+            self._inflight[future] = candidate
 
-        if not to_upload:
-            return processed
+        return processed
 
-        executor = self._upload_executor()
-        futures = {
-            executor.submit(self.backend.upload, candidate): candidate for candidate in to_upload
-        }
-        for future in as_completed(futures):
-            candidate = futures[future]
+    def _reap_completed(self) -> int:
+        if not self._inflight:
+            return 0
+        done = [future for future in self._inflight if future.done()]
+        processed = 0
+        for future in done:
+            candidate = self._inflight.pop(future)
             try:
                 result = future.result()
             except Exception as exc:
