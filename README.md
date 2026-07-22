@@ -21,10 +21,54 @@ system timezone before being sent to Immich.
 
 ## Development
 
+The project requires Python 3.11 or newer and uses `uv` for local dependency
+management. Install the runtime dependencies from the repository root:
+
 ```sh
-python -m venv .venv
-.venv/bin/python -m pip install -e ".[gui]"
-.venv/bin/python -m unittest
+uv venv
+uv pip install -e .
+```
+
+The editable install reads `pyproject.toml` and installs the runtime
+dependencies needed by the CLI. To run the optional PySide6 desktop UI, install
+the `gui` extra instead:
+
+```sh
+uv pip install -e ".[gui]"
+```
+
+Run the test suite with:
+
+```sh
+uv run python -m unittest
+```
+
+## Run Without Installing
+
+If you already have `uv`, run the helper through `uvx` in an ephemeral
+environment. This resolves the project and its dependencies into uv's cache for
+the command invocation, but it does not install `immich-sync-helper` into your
+shell or active Python environment.
+
+From a local checkout:
+
+```sh
+uvx --from . immich-sync-helper --help
+uvx --from . immich-sync-helper init --watch-path ~/Pictures/Import
+uvx --from . immich-sync-helper login --url http://localhost:2283 --api-key "$IMMICH_API_KEY"
+uvx --from . immich-sync-helper watch
+```
+
+Without cloning the repo first:
+
+```sh
+uvx --from git+https://github.com/felix920506/immich-sync-helper.git immich-sync-helper --help
+```
+
+To run the optional GUI from a local checkout, include the `gui` extra:
+
+```sh
+uvx --from ".[gui]" immich-sync-helper gui
 ```
 
 ## Basic Usage
