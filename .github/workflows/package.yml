@@ -14,8 +14,8 @@ jobs:
   test:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv run --with pytest pytest -q
@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14        # Apple Silicon
+          - os: macos-15        # Apple Silicon
             script: packaging/macos/build.sh
           - os: ubuntu-22.04    # older glibc = wider distro compatibility
             script: packaging/linux/build.sh
@@ -34,8 +34,8 @@ jobs:
             script: packaging/windows/build.ps1
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
 
@@ -107,7 +107,7 @@ jobs:
           [[ -n "${MACOS_KEYCHAIN:-}" ]] && security delete-keychain "$MACOS_KEYCHAIN" || true
           rm -f "$RUNNER_TEMP/AuthKey.p8"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: package-${{ runner.os }}
           path: |
@@ -123,7 +123,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: packages
           merge-multiple: true
