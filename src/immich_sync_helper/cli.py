@@ -19,10 +19,11 @@ from .credentials import (
 )
 from .lock import SyncLock, is_pause_requested, lock_path_for
 from .logging_setup import configure_logging
-from .paths import default_config_path
+from .paths import default_config_path, log_dir
 from .service import service_manager, tray_autostart_manager, tray_available
 from .state import StateStore
 from .sync import SyncEngine
+from .version import current_version
 from .watcher import FolderWatcher
 
 
@@ -47,7 +48,11 @@ def main(argv: list[str] | None = None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="immich-sync-helper")
     parser.add_argument("--config", help="Path to config.toml")
-    subparsers = parser.add_subparsers(dest="command")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {current_version()}")
+    subparsers = parser.add_subparsers(
+        dest="command",
+        metavar="{init,login,logout,check,scan,watch,gui,tray,service,update}",
+    )
 
     init_parser = subparsers.add_parser("init", help="Create or update the config file")
     init_parser.add_argument("--server-url")
@@ -106,7 +111,79 @@ def build_parser() -> argparse.ArgumentParser:
     service_print = service_subparsers.add_parser("print", help="Print the service definition")
     service_print.set_defaults(func=cmd_service_print)
 
+    update_parser = subparsers.add_parser(
+        "update",
+        help="Check for a newer release and install it",
+        description=(
+            "Look for a newer release on GitHub. The packaged app can download and install it, "
+            "then restart the background sync and tray icon."
+        ),
+    )
+    update_parser.add_argument("--check", action="store_true", help="Only report whether an update exists")
+    update_parser.add_argument("-y", "--yes", action="store_true", help="Install without asking")
+    update_parser.set_defaults(func=cmd_update)
+
+    # Run by the updater from the newly downloaded build; not for direct use.
+    apply_parser = subparsers.add_parser("_apply-update")
+    apply_parser.add_argument("--target", required=True)
+    apply_parser.add_argument("--wait-pid", type=int)
+    apply_parser.add_argument("--relaunch", action="append", choices=["gui", "tray"], default=[])
+    apply_parser.set_defaults(func=cmd_apply_update)
+
     return parser
+
+
+def cmd_update(args: argparse.Namespace, config_path: Path) -> int:
+    from .updater import UpdateError, check_for_updates, self_update_blocker, start_update
+
+    info = check_for_updates()
+    if not info.available:
+        print(f"Immich Sync Helper {info.current} is up to date (latest release: {info.release.tag}).")
+        return 0
+    print(f"Version {info.release.version} is available (you have {info.current}): {info.release.page_url}")
+    if args.check:
+        return 0
+    blocker = self_update_blocker()
+    if blocker is None and info.asset is None:
+        blocker = f"Release {info.release.tag} has no download for this computer."
+    if blocker:
+        print(f"Can't update automatically: {blocker}", file=sys.stderr)
+        print(f"Download it from {info.release.page_url}", file=sys.stderr)
+        return 1
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Run again with --yes to install it.", file=sys.stderr)
+            return 1
+        if input("Download and install it now? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 0
+
+    last = [-1]
+
+    def progress(done: int, total: int) -> None:
+        percent = done * 100 // total if total else 0
+        if percent != last[0]:
+            last[0] = percent
+            print(f"\rDownloading {info.asset.name}: {percent}%", end="", file=sys.stderr, flush=True)
+
+    try:
+        start_update(info, config_path=config_path, progress=progress)
+    except UpdateError as exc:
+        print(file=sys.stderr)
+        raise RuntimeError(str(exc)) from exc
+    print(file=sys.stderr)
+    print(
+        f"Installing {info.release.version}. Running helpers restart in a few seconds; "
+        f"details are logged to {log_dir() / 'update.log'}."
+    )
+    return 0
+
+
+def cmd_apply_update(args: argparse.Namespace, config_path: Path) -> int:
+    from .updater import apply_update
+
+    return apply_update(
+        Path(args.target), wait_pid=args.wait_pid, config_path=config_path, relaunch=args.relaunch
+    )
 
 
 def cmd_init(args: argparse.Namespace, config_path: Path) -> int:

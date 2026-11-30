@@ -39,6 +39,7 @@ class AppConfig:
     backend: str = "api"
     log_level: str = "INFO"
     state_db: str = ""
+    check_for_updates: bool = True
 
     @property
     def resolved_state_db(self) -> Path:
@@ -157,6 +158,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         backend=str(raw.get("backend", "api")),
         log_level=str(raw.get("log_level", "INFO")),
         state_db=str(raw.get("state_db", "")),
+        check_for_updates=bool(raw.get("check_for_updates", True)),
     )
 
 
@@ -193,6 +195,7 @@ def _to_toml(config: AppConfig) -> str:
         f"backend = {json.dumps(config.backend)}",
         f"log_level = {json.dumps(config.log_level)}",
         f"state_db = {json.dumps(config.state_db)}",
+        f"check_for_updates = {_toml_bool(config.check_for_updates)}",
         "",
     ]
     return "\n".join(lines)

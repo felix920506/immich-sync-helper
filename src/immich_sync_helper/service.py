@@ -34,7 +34,9 @@ GUI_EXECUTABLE_NAME = "Immich Sync Helper"
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 
-def helper_command(*, background: bool = False, windowed: bool = False) -> list[str]:
+def helper_command(
+    *, background: bool = False, windowed: bool = False, exe_dir: Path | None = None
+) -> list[str]:
     """Return the argv prefix that runs the helper CLI.
 
     In a packaged (PyInstaller) app `sys.executable` is the app binary rather
@@ -42,12 +44,14 @@ def helper_command(*, background: bool = False, windowed: bool = False) -> list[
     console CLI binary next to the GUI binary. With `background=True` on
     Windows, a windowless binary is chosen so no console window appears.
     `windowed=True` always picks the GUI binary, which on macOS is the one
-    the .app bundle (Dock icon, menu bar) belongs to.
+    the .app bundle (Dock icon, menu bar) belongs to. `exe_dir` names the
+    folder holding a packaged app's executables (default: this app's).
     """
     windows = sys.platform == "win32"
     gui = windowed or (background and windows)
-    if getattr(sys, "frozen", False):
+    if exe_dir is None and getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
+    if exe_dir is not None:
         name = GUI_EXECUTABLE_NAME if gui else CLI_EXECUTABLE_NAME
         return [str(exe_dir / f"{name}{'.exe' if windows else ''}")]
     python = sys.executable
@@ -59,10 +63,15 @@ def helper_command(*, background: bool = False, windowed: bool = False) -> list[
 
 
 def subcommand_command(
-    subcommand: str, config_path: Path | None, *, background: bool = True, windowed: bool = False
+    subcommand: str,
+    config_path: Path | None,
+    *,
+    background: bool = True,
+    windowed: bool = False,
+    exe_dir: Path | None = None,
 ) -> list[str]:
     config = config_path or default_config_path()
-    prefix = helper_command(background=background, windowed=windowed)
+    prefix = helper_command(background=background, windowed=windowed, exe_dir=exe_dir)
     return [*prefix, "--config", str(config), subcommand]
 
 
@@ -70,12 +79,12 @@ def watch_command(config_path: Path | None, *, background: bool = True) -> list[
     return subcommand_command("watch", config_path, background=background)
 
 
-def tray_command(config_path: Path | None) -> list[str]:
-    return subcommand_command("tray", config_path, windowed=True)
+def tray_command(config_path: Path | None, *, exe_dir: Path | None = None) -> list[str]:
+    return subcommand_command("tray", config_path, windowed=True, exe_dir=exe_dir)
 
 
-def gui_command(config_path: Path | None) -> list[str]:
-    return subcommand_command("gui", config_path, windowed=True)
+def gui_command(config_path: Path | None, *, exe_dir: Path | None = None) -> list[str]:
+    return subcommand_command("gui", config_path, windowed=True, exe_dir=exe_dir)
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess[str]:

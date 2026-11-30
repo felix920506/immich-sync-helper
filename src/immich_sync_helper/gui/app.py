@@ -12,6 +12,7 @@ from immich_sync_helper.config import (
     normalize_watch_paths,
     resolve_setup_server_url,
     save_config,
+    update_config,
 )
 from immich_sync_helper.credentials import (
     delete_account_password,
@@ -30,6 +31,7 @@ from immich_sync_helper.scanner import scan_roots
 from immich_sync_helper.service import ServiceManager, service_manager, tray_autostart_manager
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
+from immich_sync_helper.version import current_version
 from immich_sync_helper.watcher import FolderWatcher
 
 
@@ -90,6 +92,8 @@ def run_gui(config_path: Path) -> int:
         )
     except ImportError as exc:
         raise RuntimeError("Install the GUI extra first: pip install 'immich-sync-helper[gui]'") from exc
+
+    from immich_sync_helper.gui.updates import UpdateController
 
     class WatchFolderEdit(QTextEdit):
         def __init__(self):
@@ -326,6 +330,8 @@ def run_gui(config_path: Path) -> int:
             self.refresh_timer.start(2000)
             self._refresh_status_tabs()
             QTimer.singleShot(0, self._ensure_auth_ready)
+            if load_config(path).check_for_updates:
+                QTimer.singleShot(3000, lambda: self.updates.check(interactive=False))
 
         def _build_ui(self) -> None:
             root = QWidget()
@@ -351,6 +357,14 @@ def run_gui(config_path: Path) -> int:
                 self.start_at_login.setChecked(self.service_manager.is_installed())
                 self.start_at_login.setToolTip(f"Installs a {self.service_manager.kind}")
             form.addRow("Start at login", self.start_at_login)
+            updates_row = QHBoxLayout()
+            updates_row.addWidget(QLabel(f"Version {current_version()}"))
+            self.auto_update = QCheckBox("Check automatically")
+            self.check_updates = QPushButton("Check for Updates")
+            updates_row.addWidget(self.auto_update)
+            updates_row.addWidget(self.check_updates)
+            updates_row.addStretch(1)
+            form.addRow("Updates", updates_row)
             layout.addLayout(form)
 
             buttons = QHBoxLayout()
@@ -405,6 +419,26 @@ def run_gui(config_path: Path) -> int:
             self.pause.clicked.connect(self._pause)
             self.stop.clicked.connect(self._stop)
             self.start_at_login.toggled.connect(self._set_start_at_login)
+            self.updates = UpdateController(
+                self.config_path, relaunch="gui", quit_app=self.close, parent_widget=self
+            )
+            self.updates.found.connect(self._update_found)
+            self.check_updates.clicked.connect(self._check_updates)
+            self.auto_update.toggled.connect(self._set_auto_update)
+
+        def _check_updates(self) -> None:
+            if self.updates.latest is not None:
+                self.updates.offer()
+            else:
+                self.updates.check(interactive=True)
+
+        def _update_found(self, info) -> None:  # noqa: ANN001
+            version = info.release.version
+            self.check_updates.setText(f"Update to {version}…")
+            self.status.setText(f"Immich Sync Helper {version} is available; click “Update to {version}…”.")
+
+        def _set_auto_update(self, enabled: bool) -> None:
+            update_config(self.config_path, check_for_updates=enabled)
 
         def _set_start_at_login(self, enabled: bool) -> None:
             manager = self.service_manager
@@ -445,6 +479,9 @@ def run_gui(config_path: Path) -> int:
 
         def _load(self) -> None:
             config = load_config(self.config_path)
+            self.auto_update.blockSignals(True)
+            self.auto_update.setChecked(config.check_for_updates)
+            self.auto_update.blockSignals(False)
             self.paths.set_watch_paths(config.watch_paths)
             self.backend.setCurrentText(config.backend)
             self.concurrency.setValue(config.concurrency)

@@ -236,3 +236,36 @@ and earlier, right-clicking the app and choosing **Open** also works.)
 
 You only need to do this once per downloaded version. Only remove the
 quarantine flag from apps you downloaded from this repository's releases.
+Updates installed from inside the app (below) don't need this step again.
+
+### Updates
+
+The app checks this repository's [latest GitHub release](https://github.com/felix920506/immich-sync-helper/releases/latest)
+and can install it itself:
+
+- **Main window**: the *Updates* row shows your version. **Check for Updates**
+  asks GitHub now; with *Check automatically* on (the default) the window also
+  checks each time it opens, and the button turns into **Update to x.y…**
+  when there is one.
+- **Tray icon**: **Check for Updates…** in the menu. It also checks a minute
+  after it starts and then once a day, and shows a notification when a new
+  version appears.
+- **Terminal**: `immich-sync-helper update` (`--check` only reports,
+  `--yes` installs without asking).
+
+Installing downloads the release file for your system, checks it against the
+SHA-256 checksum GitHub publishes for it, and makes sure the new version
+starts. The new copy then waits for the app to quit, stops the background sync
+and tray icon, replaces the installed app in place (same folder, so start-at-login
+entries keep working), and starts again whatever was running. If replacing
+fails, the old version is put back. Each step is logged to `update.log` in the
+log folder.
+
+Self-update needs permission to replace the app's folder: on macOS the app must
+be in a folder you can write to (such as Applications, not the disk image), and
+on Linux and Windows the unpacked folder must be yours. Otherwise the update
+dialog links to the release page to download it by hand. A copy run from
+source (`uv run …`) only reports new releases; update it with `git pull`.
+
+To turn off automatic checks, untick *Check automatically* or set
+`check_for_updates = false` in `config.toml`.

@@ -161,7 +161,8 @@ def run_tray(config_path: Path) -> int:
     except ImportError as exc:
         raise RuntimeError("The tray icon requires PySide6; install the `gui` extra") from exc
 
-    from immich_sync_helper.gui.macos import hide_dock_icon
+    from immich_sync_helper.gui.macos import activate_app, hide_dock_icon
+    from immich_sync_helper.gui.updates import DAY_MS, UpdateController
     from immich_sync_helper.gui.single_instance import request_activation
     from immich_sync_helper.service import gui_command, service_manager, tray_autostart_manager
     from immich_sync_helper.state import StateStore
@@ -251,6 +252,7 @@ def run_tray(config_path: Path) -> int:
     menu.addAction(service_at_login)
     menu.addAction(icon_at_login)
     menu.addSeparator()
+    check_update = menu.addAction("Check for Updates…")
     quit_action = menu.addAction("Quit Tray Icon")
     tray.setContextMenu(menu)
 
@@ -356,6 +358,36 @@ def run_tray(config_path: Path) -> int:
             reason == QSystemTrayIcon.ActivationReason.Trigger and sys.platform != "darwin"
         ):
             open_main_window()
+
+    updates = UpdateController(config_path, relaunch="tray", quit_app=app.quit, before_dialog=activate_app)
+    announced: set[str] = set()
+
+    def update_found(info) -> None:  # noqa: ANN001
+        version = info.release.version
+        check_update.setText(f"Install Update ({version})…")
+        if version not in announced:
+            announced.add(version)
+            tray.showMessage(
+                "Update available",
+                f"Immich Sync Helper {version} is available. Choose “Install Update” from this menu.",
+            )
+
+    def on_check_update() -> None:
+        if updates.latest is not None:
+            updates.offer()
+        else:
+            updates.check(interactive=True)
+
+    def auto_check_update() -> None:
+        if load_config(config_path).check_for_updates:
+            updates.check(interactive=False)
+
+    updates.found.connect(update_found)
+    check_update.triggered.connect(on_check_update)
+    QTimer.singleShot(60_000, auto_check_update)
+    update_timer = QTimer()
+    update_timer.timeout.connect(auto_check_update)
+    update_timer.start(DAY_MS)
 
     pause.triggered.connect(toggle_pause)
     start.triggered.connect(start_service)

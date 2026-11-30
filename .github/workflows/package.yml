@@ -46,8 +46,8 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Platform tests (service + lock)
-        run: uv run --with pytest pytest -q tests/test_service.py tests/test_tray.py
+      - name: Platform tests (service, lock, updater)
+        run: uv run --with pytest pytest -q tests/test_service.py tests/test_tray.py tests/test_updater.py
 
       - name: Install Qt runtime libraries
         if: runner.os == 'Linux'
@@ -110,6 +110,8 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cli=$(find dist -type f -name immich-sync-helper -perm -u+x | head -1)
+          # The app must know its version for update checks.
+          test "$("$cli" --version)" = "immich-sync-helper $APP_VERSION"
           cfg="$RUNNER_TEMP/ish.toml"
           printf 'server_url = "http://127.0.0.1:9"\nwatch_paths = ["%s"]\nstate_db = "%s/ish.sqlite3"\n' "$RUNNER_TEMP" "$RUNNER_TEMP" > "$cfg"
           "$cli" --config "$cfg" service install --no-load
@@ -126,6 +128,8 @@ jobs:
         shell: pwsh
         run: |
           $cli = (Get-ChildItem dist -Recurse -Filter immich-sync-helper.exe | Select-Object -First 1).FullName
+          $reported = (& $cli --version | Out-String).Trim()
+          if ($reported -ne "immich-sync-helper $env:APP_VERSION") { throw "unexpected version: $reported" }
           $tmp = $env:RUNNER_TEMP -replace '\\', '/'
           $cfg = "$tmp/ish.toml"
           Set-Content $cfg "server_url = `"http://127.0.0.1:9`"`nwatch_paths = [`"$tmp`"]`nstate_db = `"$tmp/ish.sqlite3`""
