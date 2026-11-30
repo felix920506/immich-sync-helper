@@ -145,3 +145,10 @@ which a long upload can reach on transport failures alone. The GUI's *Retry
 Failed* button requeues every failed item and clears its attempt count and
 backoff; it is enabled only when something has failed, and works while a sync is
 running.
+
+## Desktop App Builds
+
+Prebuilt macOS (`.dmg`), Windows (`.zip`) and Linux (`.tar.gz`) apps are
+attached to [GitHub releases](https://github.com/felix920506/immich-sync-helper/releases).
+To build them yourself, or to set up macOS signing, see
+[`packaging/README.md`](packaging/README.md).

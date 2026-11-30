@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Immich Sync Helper
+Comment=Watch local folders and upload new media to an Immich server
+Exec="Immich Sync Helper"
+Terminal=false
+Categories=Graphics;Photography;Network;

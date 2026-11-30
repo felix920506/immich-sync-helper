@@ -24,9 +24,7 @@ class LaunchAgentManager:
         return {
             "Label": self.label,
             "ProgramArguments": [
-                sys.executable,
-                "-m",
-                "immich_sync_helper",
+                *helper_command(),
                 "--config",
                 str(config),
                 "watch",
@@ -73,6 +71,23 @@ class LaunchAgentManager:
         if completed.returncode != 0 and not allow_failure:
             message = completed.stderr.strip() or completed.stdout.strip()
             raise RuntimeError(f"launchctl failed: {message}")
+
+
+CLI_EXECUTABLE_NAME = "immich-sync-helper"
+
+
+def helper_command() -> list[str]:
+    """Return the argv prefix that runs the helper CLI.
+
+    In a packaged (PyInstaller) app `sys.executable` is the app binary rather
+    than a Python interpreter, so `-m` does not work. The bundle ships a
+    console CLI binary next to the GUI binary; use that instead.
+    """
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        suffix = ".exe" if sys.platform == "win32" else ""
+        return [str(exe_dir / f"{CLI_EXECUTABLE_NAME}{suffix}")]
+    return [sys.executable, "-m", "immich_sync_helper"]
 
 
 def service_name() -> str:

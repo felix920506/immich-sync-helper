@@ -22,6 +22,9 @@ dependencies = [
 gui = ["PySide6>=6.7"]
 dev = []
 
+[dependency-groups]
+package = ["pyinstaller>=6.10"]
+
 [project.scripts]
 immich-sync-helper = "immich_sync_helper.cli:main"
 

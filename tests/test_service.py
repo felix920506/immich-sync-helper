@@ -21,3 +21,22 @@ class ServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HelperCommandTests(unittest.TestCase):
+    def test_source_install_runs_the_module(self) -> None:
+        from immich_sync_helper.service import helper_command
+
+        self.assertEqual(helper_command()[1:], ["-m", "immich_sync_helper"])
+
+    def test_frozen_app_uses_the_bundled_cli_binary(self) -> None:
+        from unittest import mock
+
+        from immich_sync_helper import service
+
+        with mock.patch.object(service.sys, "frozen", True, create=True), mock.patch.object(
+            service.sys, "executable", "/Applications/X.app/Contents/MacOS/Immich Sync Helper"
+        ), mock.patch.object(service.sys, "platform", "darwin"):
+            command = service.helper_command()
+        self.assertEqual(len(command), 1)
+        self.assertTrue(command[0].endswith("/Contents/MacOS/immich-sync-helper"))
