@@ -177,9 +177,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MACOS_SIGNED: ${{ secrets.APPLE_API_KEY_ID != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
         run: |
-          notes=()
+          note=""
           if [[ "$MACOS_SIGNED" != "true" ]]; then
-            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+            note="$RUNNER_TEMP/notes.md"
+            cat > "$note" <<'NOTES'
           > [!NOTE]
           > The macOS app is not notarized by Apple. After dragging it to Applications, remove the quarantine flag once:
           > ```sh
@@ -187,7 +188,20 @@ jobs:
           > ```
           > or open it, then click **Open Anyway** in System Settings → Privacy & Security. See [Opening the macOS app](https://github.com/${{ github.repository }}#opening-the-macos-app).
           NOTES
-            notes=(--notes-file "$RUNNER_TEMP/notes.md")
           fi
-          gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes "${notes[@]}"
+
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Release was created on GitHub (which pushed the tag that started this
+            # run): keep its title and notes, attach the packages to it.
+            gh release upload "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [[ -n "$note" ]]; then
+              body="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+              if [[ "$body" != *com.apple.quarantine* ]]; then
+                printf '%s\n\n%s\n' "$body" "$(cat "$note")" > "$RUNNER_TEMP/body.md"
+                gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/body.md"
+              fi
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes ${note:+--notes-file "$note"}
+          fi
