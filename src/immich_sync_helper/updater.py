@@ -234,8 +234,8 @@ def install_root(
     bundle = exe.parent.parent.parent
     if exe.parent.name != "MacOS" or bundle.suffix != ".app":
         raise UpdateError(f"{exe} is not inside an .app bundle.")
-    text = str(bundle)
-    if "/AppTranslocation/" in text or text.startswith("/Volumes/"):
+    given = str(executable or sys.executable).replace("\\", "/")
+    if any("/AppTranslocation/" in text or text.startswith("/Volumes/") for text in (str(bundle), given)):
         raise UpdateError(
             "Immich Sync Helper is running from the disk image or a quarantined copy. "
             "Move it to the Applications folder (and clear the quarantine flag) first."
