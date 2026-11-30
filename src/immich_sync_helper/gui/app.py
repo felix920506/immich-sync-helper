@@ -23,12 +23,21 @@ from immich_sync_helper.credentials import (
     set_account_password,
     set_api_key,
 )
+from immich_sync_helper.lock import SyncLock, lock_path_for
 from immich_sync_helper.logging_setup import configure_logging
 from immich_sync_helper.models import FileStatus, QueueRecord, UploadCandidate, UploadResult
 from immich_sync_helper.scanner import scan_roots
+from immich_sync_helper.service import ServiceManager, service_manager
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
 from immich_sync_helper.watcher import FolderWatcher
+
+
+def _optional_service_manager() -> ServiceManager | None:
+    try:
+        return service_manager()
+    except RuntimeError:
+        return None
 
 
 STATUS_TAB_ORDER = [
@@ -133,9 +142,12 @@ def run_gui(config_path: Path) -> int:
             state = None
             watcher = None
             engine = None
+            lock = None
             try:
                 config = load_config(self.config_path)
                 configure_logging(config.log_level)
+                lock = SyncLock(lock_path_for(config.resolved_state_db))
+                lock.__enter__()
                 backend = create_backend(
                     config.backend,
                     server_url=config.normalized_server_url,
@@ -164,6 +176,8 @@ def run_gui(config_path: Path) -> int:
                     engine.close()
                 if state is not None:
                     state.close()
+                if lock is not None:
+                    lock.release()
                 self.finished.emit()
 
         @Slot()
@@ -328,6 +342,15 @@ def run_gui(config_path: Path) -> int:
             form.addRow("Watch folders", self.paths)
             form.addRow("Backend", self.backend)
             form.addRow("Concurrency", self.concurrency)
+            self.service_manager = _optional_service_manager()
+            self.start_at_login = QCheckBox("Sync in the background whenever I log in")
+            if self.service_manager is None:
+                self.start_at_login.setEnabled(False)
+                self.start_at_login.setToolTip("Not supported on this platform")
+            else:
+                self.start_at_login.setChecked(self.service_manager.is_installed())
+                self.start_at_login.setToolTip(f"Installs a {self.service_manager.kind}")
+            form.addRow("Start at login", self.start_at_login)
             layout.addLayout(form)
 
             buttons = QHBoxLayout()
@@ -381,6 +404,39 @@ def run_gui(config_path: Path) -> int:
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
             self.stop.clicked.connect(self._stop)
+            self.start_at_login.toggled.connect(self._set_start_at_login)
+
+        def _set_start_at_login(self, enabled: bool) -> None:
+            manager = self.service_manager
+            if manager is None:
+                return
+            try:
+                if enabled:
+                    self._save()
+                    self._require_auth_configured()
+                    if not load_config(self.config_path).watch_paths:
+                        raise ValueError("Add at least one watch folder first.")
+                    if self.worker is not None:
+                        self._stop()
+                    manager.install(config_path=self.config_path, load=True)
+                    self.status.setText(
+                        "Background sync started; it will also run at every login. "
+                        "This window shows its progress."
+                    )
+                else:
+                    manager.uninstall(unload=True)
+                    self.status.setText("Background sync removed from login items.")
+            except Exception as exc:
+                self.start_at_login.blockSignals(True)
+                self.start_at_login.setChecked(manager.is_installed())
+                self.start_at_login.blockSignals(False)
+                QMessageBox.critical(self, "Start at Login", str(exc))
+
+        def _background_service_running(self) -> bool:
+            manager = self.service_manager
+            if manager is None or not manager.is_installed():
+                return False
+            return bool(manager.is_running(config_path=self.config_path))
 
         def _load(self) -> None:
             config = load_config(self.config_path)
@@ -607,6 +663,15 @@ def run_gui(config_path: Path) -> int:
                 self.status.setText("Authentication required")
 
         def _start(self) -> None:
+            if self._background_service_running():
+                QMessageBox.information(
+                    self,
+                    "Background Sync Running",
+                    "The start-at-login service is already syncing these folders, and "
+                    "this window shows its progress. Turn off \"Start at login\" to "
+                    "sync from this window instead.",
+                )
+                return
             try:
                 self._save()
                 self._require_auth_configured()

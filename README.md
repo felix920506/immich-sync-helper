@@ -11,9 +11,8 @@ The project has a shared sync core with two front ends:
   validation. The GUI can also move matching remote Immich assets for watched
   local files to server-side trash without touching local files.
 
-The first target is macOS. The service integration is isolated behind a
-LaunchAgent manager so other platforms can be added without changing the sync
-engine.
+It runs on macOS, Windows and Linux, and can start syncing automatically when
+you log in (see [Start at Login](#start-at-login)).
 
 Uploads prefer image metadata timestamps from JPEG EXIF or PNG text metadata.
 If an image timestamp has no timezone offset, it is interpreted in the local
@@ -94,11 +93,41 @@ immich-sync-helper login --url http://localhost:2283 --email you@example.com
 The password is stored through the system keyring and the direct API backend
 uses Immich `/auth/login` to obtain a bearer token at runtime.
 
-For headless macOS startup:
+## Start at Login
+
+To sync in the background whenever you log in, without keeping the GUI open:
 
 ```sh
-immich-sync-helper service install
+immich-sync-helper service install     # register and start now
+immich-sync-helper service status      # installed? running?
+immich-sync-helper service uninstall   # stop and remove
+immich-sync-helper service print       # show what would be installed
 ```
+
+The GUI has the same switch: **Start at login**. Configure a server and at
+least one watch folder first; `service install` refuses to register a
+background job that would immediately fail. Each platform uses a per-user
+mechanism that needs no administrator rights:
+
+| platform | mechanism | restarts if it exits |
+| --- | --- | --- |
+| macOS | LaunchAgent `~/Library/LaunchAgents/com.immich-sync-helper.agent.plist` | yes |
+| Linux | systemd user unit `~/.config/systemd/user/immich-sync-helper.service` | on failure |
+| Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ImmichSyncHelper` | no |
+
+The job starts at login rather than at boot, because the Immich credentials
+live in your login keyring, which is only unlocked inside your session. On
+Linux, `loginctl enable-linger $USER` starts user services at boot instead;
+credentials then need to come from `IMMICH_SYNC_API_KEY` in the unit's
+environment.
+
+Only one process syncs at a time: the background job, `watch`, `scan` and the
+GUI share a lock, and a second one exits with "another Immich Sync Helper
+process is already syncing". While the background job runs, the GUI shows its
+progress instead of starting its own sync. Edits made in the GUI take effect
+the next time the job starts; toggling **Start at login** off and on restarts
+it right away. On Windows, uninstalling removes the startup entry but leaves an
+already-running helper going until you sign out.
 
 ## Large Files
 

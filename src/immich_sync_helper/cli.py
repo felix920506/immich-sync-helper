@@ -17,9 +17,10 @@ from .credentials import (
     set_account_password,
     set_api_key,
 )
+from .lock import SyncLock, lock_path_for
 from .logging_setup import configure_logging
 from .paths import default_config_path
-from .service import LaunchAgentManager
+from .service import service_manager
 from .state import StateStore
 from .sync import SyncEngine
 from .watcher import FolderWatcher
@@ -77,15 +78,24 @@ def build_parser() -> argparse.ArgumentParser:
     gui_parser = subparsers.add_parser("gui", help="Launch the optional desktop GUI")
     gui_parser.set_defaults(func=cmd_gui)
 
-    service_parser = subparsers.add_parser("service", help="Manage macOS LaunchAgent")
+    service_parser = subparsers.add_parser(
+        "service",
+        help="Start syncing automatically at login",
+        description=(
+            "Run `watch` in the background whenever you log in: a LaunchAgent on macOS, "
+            "a systemd user service on Linux, a startup entry on Windows."
+        ),
+    )
     service_subparsers = service_parser.add_subparsers(dest="service_command", required=True)
-    service_install = service_subparsers.add_parser("install", help="Install and load LaunchAgent")
-    service_install.add_argument("--no-load", action="store_true", help="Write plist without launchctl bootstrap")
+    service_install = service_subparsers.add_parser("install", help="Register and start the background service")
+    service_install.add_argument("--no-load", action="store_true", help="Register only; start at next login")
     service_install.set_defaults(func=cmd_service_install)
-    service_uninstall = service_subparsers.add_parser("uninstall", help="Unload and remove LaunchAgent")
-    service_uninstall.add_argument("--no-unload", action="store_true", help="Remove plist without launchctl bootout")
+    service_uninstall = service_subparsers.add_parser("uninstall", help="Stop and remove the background service")
+    service_uninstall.add_argument("--no-unload", action="store_true", help="Remove without stopping it now")
     service_uninstall.set_defaults(func=cmd_service_uninstall)
-    service_print = service_subparsers.add_parser("print", help="Print LaunchAgent plist")
+    service_status = service_subparsers.add_parser("status", help="Show whether the service is installed and running")
+    service_status.set_defaults(func=cmd_service_status)
+    service_print = service_subparsers.add_parser("print", help="Print the service definition")
     service_print.set_defaults(func=cmd_service_print)
 
     return parser
@@ -159,7 +169,12 @@ def cmd_check(args: argparse.Namespace, config_path: Path) -> int:
 def cmd_scan(args: argparse.Namespace, config_path: Path) -> int:
     del args
     config, state, engine, watcher = _build_runtime(config_path, with_watcher=False)
-    del config, watcher
+    del watcher
+    try:
+        lock = _acquire_sync_lock(config, state)
+    except Exception:
+        engine.close()
+        raise
     try:
         engine.state.reset_in_progress()
         print(engine.backend.check_connection())
@@ -174,12 +189,18 @@ def cmd_scan(args: argparse.Namespace, config_path: Path) -> int:
         print(f"Scan queued {changed} changed files; processed {processed}; stats {stats}")
     finally:
         state.close()
+        lock.release()
     return 0
 
 
 def cmd_watch(args: argparse.Namespace, config_path: Path) -> int:
     del args
     config, state, engine, watcher = _build_runtime(config_path, with_watcher=True)
+    try:
+        lock = _acquire_sync_lock(config, state)
+    except Exception:
+        engine.close()
+        raise
     stop_event = threading.Event()
 
     def stop(signum, frame):  # noqa: ANN001
@@ -202,6 +223,7 @@ def cmd_watch(args: argparse.Namespace, config_path: Path) -> int:
         if watcher is not None:
             watcher.stop()
         state.close()
+        lock.release()
     return 0
 
 
@@ -213,24 +235,54 @@ def cmd_gui(args: argparse.Namespace, config_path: Path) -> int:
 
 
 def cmd_service_install(args: argparse.Namespace, config_path: Path) -> int:
-    manager = LaunchAgentManager()
-    path = manager.install(config_path=config_path, load=not args.no_load)
-    print(f"Installed {path}")
+    # Fail now rather than in a background process nobody is watching.
+    config = load_config(config_path)
+    _validate_config(config, require_paths=True)
+    manager = service_manager()
+    location = manager.install(config_path=config_path, load=not args.no_load)
+    print(f"Installed {manager.kind}: {location}")
+    if args.no_load:
+        print("It will start at your next login.")
+    else:
+        print("Started; it will also start at every login.")
     return 0
 
 
 def cmd_service_uninstall(args: argparse.Namespace, config_path: Path) -> int:
     del config_path
-    manager = LaunchAgentManager()
-    path = manager.uninstall(unload=not args.no_unload)
-    print(f"Removed {path}")
+    manager = service_manager()
+    location = manager.uninstall(unload=not args.no_unload)
+    print(f"Removed {manager.kind}: {location}")
+    if sys.platform == "win32" and not args.no_unload:
+        print("A helper that is already running keeps going until you sign out.")
     return 0
+
+
+def cmd_service_status(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    manager = service_manager()
+    installed = manager.is_installed()
+    running = manager.is_running(config_path=config_path)
+    print(f"{manager.kind}: {'installed' if installed else 'not installed'} ({manager.location})")
+    if running is not None:
+        print(f"running: {'yes' if running else 'no'}")
+    return 0 if installed else 3
 
 
 def cmd_service_print(args: argparse.Namespace, config_path: Path) -> int:
     del args
-    print(LaunchAgentManager().render(config_path=config_path))
+    print(service_manager().render(config_path=config_path))
     return 0
+
+
+def _acquire_sync_lock(config: AppConfig, state: StateStore) -> SyncLock:
+    lock = SyncLock(lock_path_for(config.resolved_state_db))
+    try:
+        lock.__enter__()
+    except Exception:
+        state.close()
+        raise
+    return lock
 
 
 def _build_runtime(

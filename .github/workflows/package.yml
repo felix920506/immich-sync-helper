@@ -46,6 +46,9 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
 
+      - name: Platform tests (service + lock)
+        run: uv run --with pytest pytest -q tests/test_service.py
+
       - name: Install Qt runtime libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
@@ -100,6 +103,41 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ${{ matrix.script }}
+
+      # Register start-at-login from the packaged app (without starting it),
+      # check what was written, and remove it again.
+      - name: Start-at-login round trip
+        if: runner.os != 'Windows'
+        run: |
+          cli=$(find dist -type f -name immich-sync-helper -perm -u+x | head -1)
+          cfg="$RUNNER_TEMP/ish.toml"
+          printf 'server_url = "http://127.0.0.1:9"\nwatch_paths = ["%s"]\nstate_db = "%s/ish.sqlite3"\n' "$RUNNER_TEMP" "$RUNNER_TEMP" > "$cfg"
+          "$cli" --config "$cfg" service install --no-load
+          "$cli" --config "$cfg" service print | grep -F "$cli"
+          "$cli" --config "$cfg" service status
+          "$cli" --config "$cfg" service uninstall --no-unload
+          if "$cli" --config "$cfg" service status; then echo "still installed"; exit 1; fi
+
+      - name: Start-at-login round trip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cli = (Get-ChildItem dist -Recurse -Filter immich-sync-helper.exe | Select-Object -First 1).FullName
+          $tmp = $env:RUNNER_TEMP -replace '\\', '/'
+          $cfg = "$tmp/ish.toml"
+          Set-Content $cfg "server_url = `"http://127.0.0.1:9`"`nwatch_paths = [`"$tmp`"]`nstate_db = `"$tmp/ish.sqlite3`""
+          & $cli --config $cfg service install --no-load
+          if ($LASTEXITCODE) { throw "install failed" }
+          $entry = Get-ItemPropertyValue HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ImmichSyncHelper
+          Write-Host "Run entry: $entry"
+          if ($entry -notlike '*Immich Sync Helper.exe*watch*') { throw "unexpected Run entry" }
+          & $cli --config $cfg service status
+          if ($LASTEXITCODE) { throw "status failed" }
+          & $cli --config $cfg service uninstall
+          if ($LASTEXITCODE) { throw "uninstall failed" }
+          & $cli --config $cfg service status
+          if ($LASTEXITCODE -ne 3) { throw "still installed" }
+          exit 0
 
       - name: Clean up signing material
         if: always() && runner.os == 'macOS'
