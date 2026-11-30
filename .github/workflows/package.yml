@@ -47,7 +47,7 @@ jobs:
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Platform tests (service + lock)
-        run: uv run --with pytest pytest -q tests/test_service.py
+        run: uv run --with pytest pytest -q tests/test_service.py tests/test_tray.py
 
       - name: Install Qt runtime libraries
         if: runner.os == 'Linux'
@@ -114,8 +114,11 @@ jobs:
           printf 'server_url = "http://127.0.0.1:9"\nwatch_paths = ["%s"]\nstate_db = "%s/ish.sqlite3"\n' "$RUNNER_TEMP" "$RUNNER_TEMP" > "$cfg"
           "$cli" --config "$cfg" service install --no-load
           "$cli" --config "$cfg" service print | grep -F "$cli"
-          "$cli" --config "$cfg" service status
+          "$cli" --config "$cfg" service status | tee "$RUNNER_TEMP/status.txt"
+          grep -q "tray icon at login: yes" "$RUNNER_TEMP/status.txt"
           "$cli" --config "$cfg" service uninstall --no-unload
+          after=$("$cli" --config "$cfg" service status || true)
+          grep -q "tray icon at login: no" <<<"$after"
           if "$cli" --config "$cfg" service status; then echo "still installed"; exit 1; fi
 
       - name: Start-at-login round trip
@@ -131,12 +134,16 @@ jobs:
           $entry = Get-ItemPropertyValue HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ImmichSyncHelper
           Write-Host "Run entry: $entry"
           if ($entry -notlike '*Immich Sync Helper.exe*watch*') { throw "unexpected Run entry" }
+          $trayEntry = Get-ItemPropertyValue HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ImmichSyncHelperTray
+          Write-Host "Tray Run entry: $trayEntry"
+          if ($trayEntry -notlike '*Immich Sync Helper.exe*tray*') { throw "unexpected tray Run entry" }
           & $cli --config $cfg service status
           if ($LASTEXITCODE) { throw "status failed" }
           & $cli --config $cfg service uninstall
           if ($LASTEXITCODE) { throw "uninstall failed" }
           & $cli --config $cfg service status
           if ($LASTEXITCODE -ne 3) { throw "still installed" }
+          if (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ImmichSyncHelperTray -ErrorAction SilentlyContinue) { throw "tray entry left behind" }
           exit 0
 
       - name: Clean up signing material

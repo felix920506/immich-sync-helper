@@ -23,11 +23,11 @@ from immich_sync_helper.credentials import (
     set_account_password,
     set_api_key,
 )
-from immich_sync_helper.lock import SyncLock, lock_path_for
+from immich_sync_helper.lock import SyncLock, is_pause_requested, lock_path_for
 from immich_sync_helper.logging_setup import configure_logging
 from immich_sync_helper.models import FileStatus, QueueRecord, UploadCandidate, UploadResult
 from immich_sync_helper.scanner import scan_roots
-from immich_sync_helper.service import ServiceManager, service_manager
+from immich_sync_helper.service import ServiceManager, service_manager, tray_autostart_manager
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
 from immich_sync_helper.watcher import FolderWatcher
@@ -163,7 +163,7 @@ def run_gui(config_path: Path) -> int:
                 watcher = FolderWatcher(config, engine.enqueue_path)
                 watcher.start()
                 while not self.stop_event.is_set():
-                    engine.set_paused(self.paused)
+                    engine.set_paused(self.paused or is_pause_requested(config.resolved_state_db))
                     processed = engine.tick()
                     if processed == 0:
                         self.stop_event.wait(0.5)
@@ -419,12 +419,17 @@ def run_gui(config_path: Path) -> int:
                     if self.worker is not None:
                         self._stop()
                     manager.install(config_path=self.config_path, load=True)
+                    # The tray icon is the service's visible face: status,
+                    # pause and retry without opening this window.
+                    tray_autostart_manager().install(config_path=self.config_path, load=True)
                     self.status.setText(
                         "Background sync started; it will also run at every login. "
-                        "This window shows its progress."
+                        "Its icon is in the menu bar / system tray, and this window "
+                        "shows its progress."
                     )
                 else:
                     manager.uninstall(unload=True)
+                    tray_autostart_manager().uninstall(unload=False)
                     self.status.setText("Background sync removed from login items.")
             except Exception as exc:
                 self.start_at_login.blockSignals(True)

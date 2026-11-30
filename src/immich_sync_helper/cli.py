@@ -17,10 +17,10 @@ from .credentials import (
     set_account_password,
     set_api_key,
 )
-from .lock import SyncLock, lock_path_for
+from .lock import SyncLock, is_pause_requested, lock_path_for
 from .logging_setup import configure_logging
 from .paths import default_config_path
-from .service import service_manager
+from .service import service_manager, tray_autostart_manager, tray_available
 from .state import StateStore
 from .sync import SyncEngine
 from .watcher import FolderWatcher
@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
     gui_parser = subparsers.add_parser("gui", help="Launch the optional desktop GUI")
     gui_parser.set_defaults(func=cmd_gui)
 
+    tray_parser = subparsers.add_parser(
+        "tray", help="Show a system tray / menu bar icon for the background service"
+    )
+    tray_parser.set_defaults(func=cmd_tray)
+
     service_parser = subparsers.add_parser(
         "service",
         help="Start syncing automatically at login",
@@ -89,6 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
     service_subparsers = service_parser.add_subparsers(dest="service_command", required=True)
     service_install = service_subparsers.add_parser("install", help="Register and start the background service")
     service_install.add_argument("--no-load", action="store_true", help="Register only; start at next login")
+    service_install.add_argument(
+        "--no-tray", action="store_true", help="Don't also show the tray icon at login"
+    )
     service_install.set_defaults(func=cmd_service_install)
     service_uninstall = service_subparsers.add_parser("uninstall", help="Stop and remove the background service")
     service_uninstall.add_argument("--no-unload", action="store_true", help="Remove without stopping it now")
@@ -215,7 +223,9 @@ def cmd_watch(args: argparse.Namespace, config_path: Path) -> int:
         engine.initial_scan()
         watcher.start()
         logging.getLogger(__name__).info("watching %s", ", ".join(config.watch_paths))
+        state_db = config.resolved_state_db
         while not stop_event.is_set():
+            engine.set_paused(is_pause_requested(state_db))
             processed = engine.tick()
             if processed == 0:
                 stop_event.wait(0.5)
@@ -234,6 +244,13 @@ def cmd_gui(args: argparse.Namespace, config_path: Path) -> int:
     return run_gui(config_path)
 
 
+def cmd_tray(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    from .gui.tray import run_tray
+
+    return run_tray(config_path)
+
+
 def cmd_service_install(args: argparse.Namespace, config_path: Path) -> int:
     # Fail now rather than in a background process nobody is watching.
     config = load_config(config_path)
@@ -241,6 +258,10 @@ def cmd_service_install(args: argparse.Namespace, config_path: Path) -> int:
     manager = service_manager()
     location = manager.install(config_path=config_path, load=not args.no_load)
     print(f"Installed {manager.kind}: {location}")
+    if not args.no_tray and tray_available():
+        tray = tray_autostart_manager()
+        tray_location = tray.install(config_path=config_path, load=not args.no_load)
+        print(f"Installed tray icon {tray.kind}: {tray_location}")
     if args.no_load:
         print("It will start at your next login.")
     else:
@@ -253,6 +274,9 @@ def cmd_service_uninstall(args: argparse.Namespace, config_path: Path) -> int:
     manager = service_manager()
     location = manager.uninstall(unload=not args.no_unload)
     print(f"Removed {manager.kind}: {location}")
+    tray = tray_autostart_manager()
+    if tray.is_installed():
+        print(f"Removed tray icon {tray.kind}: {tray.uninstall(unload=not args.no_unload)}")
     if sys.platform == "win32" and not args.no_unload:
         print("A helper that is already running keeps going until you sign out.")
     return 0
@@ -266,6 +290,8 @@ def cmd_service_status(args: argparse.Namespace, config_path: Path) -> int:
     print(f"{manager.kind}: {'installed' if installed else 'not installed'} ({manager.location})")
     if running is not None:
         print(f"running: {'yes' if running else 'no'}")
+    tray = tray_autostart_manager()
+    print(f"tray icon at login: {'yes' if tray.is_installed() else 'no'} ({tray.location})")
     return 0 if installed else 3
 
 

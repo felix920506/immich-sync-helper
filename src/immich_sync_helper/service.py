@@ -7,6 +7,10 @@ credentials is available:
 * macOS   - a LaunchAgent in ~/Library/LaunchAgents (restarted if it exits)
 * Linux   - a systemd user unit in ~/.config/systemd/user (restarted on failure)
 * Windows - a value under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
+
+The tray icon gets its own login item (`tray_autostart_manager`): a
+LaunchAgent on macOS, an XDG autostart entry on Linux (desktop sessions start
+those, not systemd), and a second Run value on Windows.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .lock import is_locked, lock_path_for
+from .lock import is_locked, lock_path_for, tray_lock_path_for
 from .paths import APP_SLUG, default_config_path, default_log_path
 
 CLI_EXECUTABLE_NAME = "immich-sync-helper"
@@ -30,30 +34,48 @@ GUI_EXECUTABLE_NAME = "Immich Sync Helper"
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 
-def helper_command(*, background: bool = False) -> list[str]:
+def helper_command(*, background: bool = False, windowed: bool = False) -> list[str]:
     """Return the argv prefix that runs the helper CLI.
 
     In a packaged (PyInstaller) app `sys.executable` is the app binary rather
     than a Python interpreter, so `-m` does not work; the bundle ships a
     console CLI binary next to the GUI binary. With `background=True` on
     Windows, a windowless binary is chosen so no console window appears.
+    `windowed=True` always picks the GUI binary, which on macOS is the one
+    the .app bundle (Dock icon, menu bar) belongs to.
     """
     windows = sys.platform == "win32"
+    gui = windowed or (background and windows)
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        name = GUI_EXECUTABLE_NAME if (background and windows) else CLI_EXECUTABLE_NAME
+        name = GUI_EXECUTABLE_NAME if gui else CLI_EXECUTABLE_NAME
         return [str(exe_dir / f"{name}{'.exe' if windows else ''}")]
     python = sys.executable
-    if background and windows:
+    if gui and windows:
         pythonw = Path(python).with_name("pythonw.exe")
         if pythonw.exists():
             python = str(pythonw)
     return [python, "-m", "immich_sync_helper"]
 
 
-def watch_command(config_path: Path | None, *, background: bool = True) -> list[str]:
+def subcommand_command(
+    subcommand: str, config_path: Path | None, *, background: bool = True, windowed: bool = False
+) -> list[str]:
     config = config_path or default_config_path()
-    return [*helper_command(background=background), "--config", str(config), "watch"]
+    prefix = helper_command(background=background, windowed=windowed)
+    return [*prefix, "--config", str(config), subcommand]
+
+
+def watch_command(config_path: Path | None, *, background: bool = True) -> list[str]:
+    return subcommand_command("watch", config_path, background=background)
+
+
+def tray_command(config_path: Path | None) -> list[str]:
+    return subcommand_command("tray", config_path, windowed=True)
+
+
+def gui_command(config_path: Path | None) -> list[str]:
+    return subcommand_command("gui", config_path, windowed=True)
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -91,6 +113,8 @@ class ServiceManager(Protocol):
 class LaunchAgentManager:
     label: str = "com.immich-sync-helper.agent"
     run: Runner = field(default=_run, compare=False, repr=False)
+    # "watch" for the background service; "tray" for the menu bar icon.
+    subcommand: str = "watch"
 
     kind = "macOS LaunchAgent"
 
@@ -108,6 +132,18 @@ class LaunchAgentManager:
 
     def plist(self, *, config_path: Path | None = None) -> dict:
         log_path = default_log_path()
+        if self.subcommand == "tray":
+            return {
+                "Label": self.label,
+                "ProgramArguments": tray_command(config_path),
+                "RunAtLoad": True,
+                # Quitting the icon should stick until the next login.
+                "KeepAlive": False,
+                "LimitLoadToSessionType": "Aqua",
+                "ProcessType": "Interactive",
+                "StandardOutPath": str(log_path),
+                "StandardErrorPath": str(log_path),
+            }
         return {
             "Label": self.label,
             "ProgramArguments": watch_command(config_path),
@@ -304,6 +340,7 @@ class WindowsRunKeyManager:
     value_name: str = "ImmichSyncHelper"
     registry: Registry = field(default_factory=_WinRegRunKey, compare=False, repr=False)
     launch: Callable[[list[str]], None] | None = field(default=None, compare=False, repr=False)
+    subcommand: str = "watch"
 
     kind = "Windows startup entry"
 
@@ -312,6 +349,8 @@ class WindowsRunKeyManager:
         return f"HKEY_CURRENT_USER\\{RUN_KEY}\\{self.value_name}"
 
     def command(self, *, config_path: Path | None = None) -> list[str]:
+        if self.subcommand == "tray":
+            return tray_command(config_path)
         return watch_command(config_path, background=True)
 
     def render(self, *, config_path: Path | None = None) -> str:
@@ -334,13 +373,15 @@ class WindowsRunKeyManager:
 
     def is_running(self, *, config_path: Path | None = None) -> bool | None:
         # Windows has no process supervisor to ask, so check whether some
-        # helper holds the sync lock for this configuration.
+        # helper holds the lock for this configuration.
         from .config import load_config
 
         try:
             state_db = load_config(config_path or default_config_path()).resolved_state_db
         except Exception:
             return None
+        if self.subcommand == "tray":
+            return is_locked(tray_lock_path_for(state_db))
         return is_locked(lock_path_for(state_db))
 
 
@@ -362,6 +403,84 @@ def _launch_detached(command: list[str]) -> None:
     )
 
 
+# ------------------------------------------------------- Linux (desktop login)
+
+
+def _desktop_exec_quote(arg: str) -> str:
+    # Desktop Entry spec: quote args containing reserved characters, escape
+    # `"`, `` ` ``, `$` and `\` inside quotes, and double any `%`.
+    arg = arg.replace("%", "%%")
+    if not any(ch in arg for ch in " \t\n\"'\\><~|&;$*?#()`"):
+        return arg
+    escaped = "".join("\\" + ch if ch in '"`$\\' else ch for ch in arg)
+    return f'"{escaped}"'
+
+
+@dataclass(frozen=True)
+class XdgAutostartManager:
+    """Starts a desktop program at login via ~/.config/autostart."""
+
+    file_name: str = f"{APP_SLUG}-tray.desktop"
+    autostart_dir: Path | None = None
+    launch: Callable[[list[str]], None] | None = field(default=None, compare=False, repr=False)
+
+    kind = "desktop autostart entry"
+
+    @property
+    def path(self) -> Path:
+        if self.autostart_dir is not None:
+            return self.autostart_dir / self.file_name
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        return config_home / "autostart" / self.file_name
+
+    @property
+    def location(self) -> str:
+        return str(self.path)
+
+    def command(self, *, config_path: Path | None = None) -> list[str]:
+        return tray_command(config_path)
+
+    def render(self, *, config_path: Path | None = None) -> str:
+        exec_line = " ".join(_desktop_exec_quote(arg) for arg in self.command(config_path=config_path))
+        return "\n".join(
+            [
+                "[Desktop Entry]",
+                "Type=Application",
+                "Name=Immich Sync Helper (tray)",
+                "Comment=Status and controls for Immich background sync",
+                f"Exec={exec_line}",
+                "Terminal=false",
+                "NoDisplay=true",
+                "X-GNOME-Autostart-enabled=true",
+                "",
+            ]
+        )
+
+    def install(self, *, config_path: Path | None = None, load: bool = True) -> str:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(self.render(config_path=config_path), encoding="utf-8")
+        if load:
+            (self.launch or _launch_detached)(self.command(config_path=config_path))
+        return str(self.path)
+
+    def uninstall(self, *, unload: bool = True) -> str:
+        del unload  # The running icon stays until the user quits it.
+        self.path.unlink(missing_ok=True)
+        return str(self.path)
+
+    def is_installed(self) -> bool:
+        return self.path.exists()
+
+    def is_running(self, *, config_path: Path | None = None) -> bool | None:
+        from .config import load_config
+
+        try:
+            state_db = load_config(config_path or default_config_path()).resolved_state_db
+        except Exception:
+            return None
+        return is_locked(tray_lock_path_for(state_db))
+
+
 # ------------------------------------------------------------------- factory
 
 
@@ -374,6 +493,24 @@ def service_manager(platform: str | None = None) -> ServiceManager:
     if platform.startswith("linux"):
         return SystemdUserServiceManager()
     raise RuntimeError(f"start-at-login is not supported on {platform}")
+
+
+def tray_autostart_manager(platform: str | None = None) -> ServiceManager:
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return LaunchAgentManager(label="com.immich-sync-helper.tray", subcommand="tray")
+    if platform == "win32":
+        return WindowsRunKeyManager(value_name="ImmichSyncHelperTray", subcommand="tray")
+    if platform.startswith("linux"):
+        return XdgAutostartManager()
+    raise RuntimeError(f"a tray icon at login is not supported on {platform}")
+
+
+def tray_available() -> bool:
+    """True if the Qt tray can run (always in the packaged app)."""
+    import importlib.util
+
+    return getattr(sys, "frozen", False) or importlib.util.find_spec("PySide6") is not None
 
 
 def service_name() -> str:

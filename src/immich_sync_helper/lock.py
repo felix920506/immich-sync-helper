@@ -20,6 +20,11 @@ def lock_path_for(state_db: Path) -> Path:
     return state_db.with_name(state_db.name + ".lock")
 
 
+def tray_lock_path_for(state_db: Path) -> Path:
+    """Held by the running tray icon, so a second one exits instead of duplicating it."""
+    return state_db.with_name(state_db.name + ".tray.lock")
+
+
 class SyncLock:
     def __init__(self, path: Path):
         self.path = path
@@ -87,3 +92,27 @@ def is_locked(path: Path) -> bool:
         probe.release()
         return False
     return True
+
+
+# ------------------------------------------------------------------- pausing
+#
+# Pausing is requested through a flag file next to the state database, so
+# any process (the tray, the GUI, a terminal) can pause whichever process is
+# currently syncing. The syncing process checks it on every tick.
+
+
+def pause_flag_path(state_db: Path) -> Path:
+    return state_db.with_name(state_db.name + ".paused")
+
+
+def is_pause_requested(state_db: Path) -> bool:
+    return pause_flag_path(state_db).exists()
+
+
+def request_pause(state_db: Path, paused: bool) -> None:
+    flag = pause_flag_path(state_db)
+    if paused:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)

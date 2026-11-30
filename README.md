@@ -121,6 +121,29 @@ Linux, `loginctl enable-linger $USER` starts user services at boot instead;
 credentials then need to come from `IMMICH_SYNC_API_KEY` in the unit's
 environment.
 
+### Tray Icon
+
+`service install` (and the GUI's **Start at login**) also puts an icon in the
+macOS menu bar or the Windows / Linux system tray, which starts at every login
+alongside the background sync. Run it by hand with `immich-sync-helper tray`.
+The icon shows what the background sync is doing: blue while uploading, green
+when up to date, orange when paused, red when uploads failed, and an outline
+when the sync isn't running. Its menu has:
+
+- the current status, e.g. "Uploading 2 of 14" and "3 uploads failed"
+- **Pause Syncing / Resume Syncing**; uploads already in progress finish first
+- **Start Background Sync**, when it isn't running
+- **Retry Failed Uploads**
+- **Open Immich Sync Helper…** (the main window) and **Open Immich in Browser**
+- **Show Log**
+- **Sync in Background at Login** and **Show This Icon at Login** switches
+- **Quit Tray Icon**, which hides the icon; the sync itself keeps running
+
+It also shows a notification when uploads fail or the background sync stops
+unexpectedly. On Windows and Linux, clicking the icon opens the main window.
+Pass `--no-tray` to `service install` to skip the icon. On GNOME, tray icons
+need the *AppIndicator and KStatusNotifierItem Support* extension.
+
 Only one process syncs at a time: the background job, `watch`, `scan` and the
 GUI share a lock, and a second one exits with "another Immich Sync Helper
 process is already syncing". While the background job runs, the GUI shows its
