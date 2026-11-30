@@ -27,8 +27,11 @@ git tag v0.2.0 && git push origin v0.2.0
 ## macOS signing and notarization
 
 Unsigned (ad-hoc signed) builds work, but Gatekeeper blocks them on other Macs
-until the user right-clicks → Open, or clears the quarantine attribute. A
-build that opens normally needs two things:
+until the user clears the quarantine attribute
+(`xattr -dr com.apple.quarantine "/Applications/Immich Sync Helper.app"`) or
+clicks *Open Anyway* in System Settings → Privacy & Security; see
+["Opening the macOS app"](../README.md#opening-the-macos-app). A build that
+opens normally needs two things:
 
 1. A **Developer ID Application** certificate. This requires a paid Apple
    Developer Program membership, and only the team's Account Holder can create

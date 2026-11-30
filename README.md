@@ -181,3 +181,32 @@ Prebuilt macOS (`.dmg`), Windows (`.zip`) and Linux (`.tar.gz`) apps are
 attached to [GitHub releases](https://github.com/felix920506/immich-sync-helper/releases).
 To build them yourself, or to set up macOS signing, see
 [`packaging/README.md`](packaging/README.md).
+
+### Opening the macOS app
+
+The macOS app is not signed with an Apple Developer ID, so the first time you
+open it macOS says it "cannot be opened because Apple cannot check it for
+malicious software" or that it "is damaged and can't be opened". It isn't
+damaged: macOS marks every downloaded file with a quarantine flag, and
+Gatekeeper refuses unsigned apps that carry it.
+
+1. Open the `.dmg` and drag **Immich Sync Helper** into **Applications**.
+2. Remove the quarantine flag in Terminal:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Immich Sync Helper.app"
+   ```
+
+   `-d` deletes the `com.apple.quarantine` attribute and `-r` applies it to
+   every file inside the app bundle. Check it worked with
+   `xattr -lr "/Applications/Immich Sync Helper.app" | grep quarantine`, which
+   should print nothing.
+3. Open the app normally.
+
+Without Terminal: try to open the app once, then go to **System Settings →
+Privacy & Security**, scroll to *Security*, click **Open Anyway** next to the
+message about Immich Sync Helper, and confirm with your password. (On macOS 14
+and earlier, right-clicking the app and choosing **Open** also works.)
+
+You only need to do this once per downloaded version. Only remove the
+quarantine flag from apps you downloaded from this repository's releases.
