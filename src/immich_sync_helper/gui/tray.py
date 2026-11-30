@@ -153,34 +153,6 @@ def web_url(config: AppConfig) -> str:
 # ----------------------------------------------------------------------- Qt
 
 
-def _hide_dock_icon() -> None:
-    """Make the process a menu-bar-only app on macOS (no Dock icon).
-
-    The tray shares the .app bundle with the main window, so this can't be
-    set in Info.plist (LSUIElement) without hiding the main window's Dock
-    icon too. Calls `[NSApp setActivationPolicy:Accessory]` through ctypes.
-    """
-    if sys.platform != "darwin":
-        return
-    try:
-        import ctypes
-        import ctypes.util
-
-        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
-        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        msg_ptr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
-        send_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(msg_ptr)
-        send_long = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(msg_ptr)
-        app = send_id(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
-        send_long(app, objc.sel_registerName(b"setActivationPolicy:"), 1)  # Accessory
-    except Exception:  # noqa: BLE001 - cosmetic; a Dock icon is not fatal
-        pass
-
-
 def run_tray(config_path: Path) -> int:
     try:
         from PySide6.QtCore import QTimer, QUrl
@@ -189,6 +161,8 @@ def run_tray(config_path: Path) -> int:
     except ImportError as exc:
         raise RuntimeError("The tray icon requires PySide6; install the `gui` extra") from exc
 
+    from immich_sync_helper.gui.macos import hide_dock_icon
+    from immich_sync_helper.gui.single_instance import request_activation
     from immich_sync_helper.service import gui_command, service_manager, tray_autostart_manager
     from immich_sync_helper.state import StateStore
 
@@ -202,7 +176,7 @@ def run_tray(config_path: Path) -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Immich Sync Helper")
-    _hide_dock_icon()
+    hide_dock_icon()
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
         instance.release()
@@ -346,6 +320,9 @@ def run_tray(config_path: Path) -> int:
         refresh()
 
     def open_main_window() -> None:
+        # Bring an already-open window forward rather than opening another.
+        if request_activation(config_path):
+            return
         try:
             subprocess.Popen(gui_command(config_path), close_fds=True)
         except OSError as exc:

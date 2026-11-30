@@ -141,6 +141,9 @@ when the sync isn't running. Its menu has:
 
 It also shows a notification when uploads fail or the background sync stops
 unexpectedly. On Windows and Linux, clicking the icon opens the main window.
+There is only ever one main window per configuration: opening it again, from
+the tray or by launching the app a second time, brings the existing window to
+the front (restoring it if minimized) instead of opening another.
 Pass `--no-tray` to `service install` to skip the icon. On GNOME, tray icons
 need the *AppIndicator and KStatusNotifierItem Support* extension.
 

@@ -815,10 +815,24 @@ def run_gui(config_path: Path) -> int:
             self._stop()
             super().closeEvent(event)
 
+    from immich_sync_helper.gui.single_instance import (
+        ActivationServer,
+        bring_to_front,
+        request_activation,
+    )
+
     app = QApplication([])
+    if request_activation(config_path):
+        # Already open for this config: that window comes forward instead.
+        print("Immich Sync Helper is already open; bringing its window to the front.")
+        return 0
     window = MainWindow(config_path)
+    activation = ActivationServer(config_path, lambda: bring_to_front(window))
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        activation.close()
 
 
 def reset_app_state(config_path: Path, *, clear_credentials: bool = True) -> int:
