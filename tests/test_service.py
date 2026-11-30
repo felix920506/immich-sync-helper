@@ -52,7 +52,7 @@ class LaunchAgentTests(unittest.TestCase):
         payload = plistlib.loads(rendered.encode("utf-8"))
         self.assertEqual(payload["Label"], "com.example.test")
         self.assertIn("watch", payload["ProgramArguments"])
-        self.assertIn("/tmp/config.toml", payload["ProgramArguments"])
+        self.assertIn(str(Path("/tmp/config.toml")), payload["ProgramArguments"])
         self.assertTrue(payload["RunAtLoad"])
         self.assertTrue(payload["KeepAlive"])
 
@@ -75,9 +75,11 @@ class LaunchAgentTests(unittest.TestCase):
 class SystemdTests(unittest.TestCase):
     def test_unit_quotes_paths_with_spaces(self) -> None:
         manager = SystemdUserServiceManager(unit_dir=Path("/tmp"))
-        unit = manager.render(config_path=Path("/home/me/My Config/100%.toml"))
+        config = Path("/home/me/My Config/100%.toml")
+        unit = manager.render(config_path=config)
         exec_line = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
-        self.assertIn('"/home/me/My Config/100%%.toml"', exec_line)
+        expected = str(config).replace("\\", "\\\\").replace("%", "%%")
+        self.assertIn(f'"{expected}"', exec_line)
         self.assertTrue(exec_line.endswith('"watch"'))
         self.assertIn("WantedBy=default.target", unit)
         self.assertIn("Restart=on-failure", unit)
@@ -139,7 +141,8 @@ class HelperCommandTests(unittest.TestCase):
         ), mock.patch.object(service.sys, "platform", "darwin"):
             command = helper_command(background=True)
         self.assertEqual(len(command), 1)
-        self.assertTrue(command[0].endswith("/Contents/MacOS/immich-sync-helper"))
+        self.assertEqual(Path(command[0]).name, "immich-sync-helper")
+        self.assertEqual(Path(command[0]).parent.name, "MacOS")
 
     def test_frozen_windows_background_uses_the_windowless_binary(self) -> None:
         with mock.patch.object(service.sys, "frozen", True, create=True), mock.patch.object(
