@@ -23,13 +23,15 @@ class MediaScannerStateTests(unittest.TestCase):
             hidden.write_bytes(b"hidden")
             unsupported.write_text("notes", encoding="utf-8")
 
-            config = AppConfig(watch_paths=[str(root)])
+            config = AppConfig(watch_paths=[str(root)], settle_seconds=0.0, verify_file_closed=False)
             self.assertTrue(is_supported_media(photo))
             self.assertFalse(is_supported_media(unsupported))
             self.assertTrue(is_ignored(hidden, root, config.ignore_globs, include_hidden=False))
             self.assertEqual(list(iter_media_files(root, config)), [photo])
 
-            uri_config = AppConfig(watch_paths=[root.as_uri()])
+            uri_config = AppConfig(
+                watch_paths=[root.as_uri()], settle_seconds=0.0, verify_file_closed=False
+            )
             self.assertEqual([snapshot.path for snapshot in scan_roots(uri_config)], [photo.resolve()])
 
     def test_state_tracks_changes_and_terminal_results(self) -> None:
@@ -117,6 +119,44 @@ class MediaScannerStateTests(unittest.TestCase):
                 self.assertEqual(len(store.recent(50)), 50)
                 grouped = store.records_by_status()
                 self.assertEqual(len(grouped[FileStatus.PENDING]), 60)
+            finally:
+                store.close()
+
+    def test_retry_failed_requeues_only_failed_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StateStore(root / "state.sqlite3")
+            try:
+                for name in ("stuck.mp4", "fine.jpg"):
+                    (root / name).write_bytes(b"data")
+                    store.upsert_snapshot(snapshot_file(root / name))
+                stuck = next(c for c in store.next_candidates(10) if c.path.name == "stuck.mp4")
+                fine = next(c for c in store.next_candidates(10) if c.path.name == "fine.jpg")
+                store.complete(fine, UploadResult(FileStatus.UPLOADED, asset_id="asset-1"))
+                for _ in range(5):
+                    store.fail(stuck, "Server disconnected without sending a response.")
+
+                # Exhausted attempts and a long backoff put it out of reach.
+                self.assertEqual(store.next_candidates(10), [])
+
+                self.assertEqual(store.retry_failed(), 1)
+
+                by_path = {record.path.name: record for record in store.recent(10)}
+                self.assertEqual(by_path["stuck.mp4"].status, FileStatus.PENDING)
+                self.assertEqual(by_path["stuck.mp4"].attempts, 0)
+                self.assertIsNone(by_path["stuck.mp4"].last_error)
+                self.assertEqual(by_path["fine.jpg"].status, FileStatus.UPLOADED)
+                self.assertEqual(
+                    [c.path.name for c in store.next_candidates(10)], ["stuck.mp4"]
+                )
+            finally:
+                store.close()
+
+    def test_retry_failed_is_a_no_op_without_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "state.sqlite3")
+            try:
+                self.assertEqual(store.retry_failed(), 0)
             finally:
                 store.close()
 

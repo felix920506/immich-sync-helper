@@ -221,6 +221,49 @@ class StateStore:
         )
         self._db.commit()
 
+    def defer(self, candidate: UploadCandidate, seconds: float, reason: str) -> None:
+        """Push a candidate back to pending without spending one of its attempts.
+
+        Used when a file is not ready to upload yet (still being written, or
+        changed since it was hashed) — that is not an upload failure.
+        """
+        now = time.time()
+        self._db.execute(
+            """
+            UPDATE files
+               SET status = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+             WHERE path = ?
+            """,
+            (
+                FileStatus.PENDING.value,
+                now + max(0.0, seconds),
+                reason,
+                now,
+                str(candidate.path),
+            ),
+        )
+        self._db.commit()
+
+    def retry_failed(self) -> int:
+        """Requeue every failed file, clearing its attempts and backoff.
+
+        A large upload can exhaust `next_candidates`' attempt budget on
+        transport failures alone and then never be offered again; this puts
+        those files back in the queue.
+        """
+        now = time.time()
+        cursor = self._db.execute(
+            """
+            UPDATE files
+               SET status = ?, attempts = 0, next_attempt_at = 0,
+                   last_error = NULL, updated_at = ?
+             WHERE status = ?
+            """,
+            (FileStatus.PENDING.value, now, FileStatus.FAILED.value),
+        )
+        self._db.commit()
+        return int(cursor.rowcount)
+
     def reset_in_progress(self) -> int:
         cursor = self._db.execute(
             "UPDATE files SET status = ? WHERE status = ?",

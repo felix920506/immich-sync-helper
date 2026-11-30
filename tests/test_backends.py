@@ -27,6 +27,28 @@ class FakeResponse:
         return None
 
 
+def _fake_httpx(request):  # noqa: ANN001
+    """Minimal httpx stand-in: a pooled Client that forwards to `request`."""
+
+    class FakeClient:
+        def __init__(self, **kwargs):  # noqa: ANN003
+            self.kwargs = kwargs
+            self.closed = False
+
+        def request(self, method, url, **kwargs):  # noqa: ANN001, ANN003
+            return request(method, url, **kwargs)
+
+        def close(self) -> None:
+            self.closed = True
+
+    return types.SimpleNamespace(
+        Client=FakeClient,
+        Timeout=lambda *args, **kwargs: ("timeout", args, kwargs),
+        HTTPError=Exception,
+        HTTPStatusError=Exception,
+    )
+
+
 class BackendTests(unittest.TestCase):
     def test_api_backend_connection_preflight_and_upload(self) -> None:
         calls = []
@@ -55,11 +77,7 @@ class BackendTests(unittest.TestCase):
                 return FakeResponse({"id": "asset-1", "status": "created"})
             raise AssertionError(url)
 
-        fake_httpx = types.SimpleNamespace(
-            request=request,
-            HTTPError=Exception,
-            HTTPStatusError=Exception,
-        )
+        fake_httpx = _fake_httpx(request)
 
         with mock.patch.dict(sys.modules, {"httpx": fake_httpx}):
             with tempfile.TemporaryDirectory() as directory:
@@ -127,11 +145,7 @@ class BackendTests(unittest.TestCase):
                 return FakeResponse({"authStatus": True})
             raise AssertionError(url)
 
-        fake_httpx = types.SimpleNamespace(
-            request=request,
-            HTTPError=Exception,
-            HTTPStatusError=Exception,
-        )
+        fake_httpx = _fake_httpx(request)
         credentials = ResolvedCredentials(email="person@example.com", password="secret")
 
         with mock.patch.dict(sys.modules, {"httpx": fake_httpx}):

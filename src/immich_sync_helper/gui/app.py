@@ -140,10 +140,12 @@ def run_gui(config_path: Path) -> int:
                     config.backend,
                     server_url=config.normalized_server_url,
                     credentials=resolve_credentials(config.auth_email),
+                    retries=config.upload_retries,
                 )
                 state = StateStore(config.resolved_state_db)
                 engine = SyncEngine(config, state, backend, progress=self.progress.emit)
                 engine.set_paused(self.paused)
+                state.reset_in_progress()
                 self.status.emit(backend.check_connection())
                 engine.initial_scan()
                 watcher = FolderWatcher(config, engine.enqueue_path)
@@ -333,6 +335,8 @@ def run_gui(config_path: Path) -> int:
             self.connection = QPushButton("Connection")
             self.save = QPushButton("Save")
             self.trash_remote = QPushButton("Trash Remote")
+            self.retry_failed = QPushButton("Retry Failed")
+            self.retry_failed.setEnabled(False)
             self.reset = QPushButton("Reset")
             self.start = QPushButton("Start")
             self.pause = QPushButton("Pause")
@@ -344,6 +348,7 @@ def run_gui(config_path: Path) -> int:
                 self.connection,
                 self.save,
                 self.trash_remote,
+                self.retry_failed,
                 self.reset,
                 self.start,
                 self.pause,
@@ -371,6 +376,7 @@ def run_gui(config_path: Path) -> int:
             self.connection.clicked.connect(lambda: self._open_auth_dialog())
             self.save.clicked.connect(self._save)
             self.trash_remote.clicked.connect(self._trash_remote_watch_assets)
+            self.retry_failed.clicked.connect(self._retry_failed)
             self.reset.clicked.connect(self._reset)
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
@@ -465,6 +471,48 @@ def run_gui(config_path: Path) -> int:
 
             self.status.setText(f"Moved {moved} remote asset(s) to Immich trash")
             self._refresh_status_tabs()
+
+        def _retry_failed(self) -> None:
+            try:
+                config = load_config(self.config_path)
+                state = StateStore(config.resolved_state_db)
+            except Exception as exc:
+                QMessageBox.critical(self, "Retry Failed Uploads", str(exc))
+                return
+
+            try:
+                failed = state.records_by_status().get(FileStatus.FAILED, [])
+                if not failed:
+                    self.status.setText("No failed items to retry.")
+                    return
+
+                total = sum(record.size for record in failed)
+                confirm = QMessageBox(self)
+                confirm.setIcon(QMessageBox.Icon.Question)
+                confirm.setWindowTitle("Retry Failed Uploads")
+                confirm.setText(f"Queue {len(failed)} failed item(s) for another attempt?")
+                confirm.setInformativeText(
+                    f"{_format_size(total)} will be re-sent from the start — Immich has no "
+                    "resumable upload — and attempt counts will be cleared."
+                )
+                confirm.setDetailedText("\n".join(_retry_summary_lines(failed)))
+                confirm.setStandardButtons(
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+                )
+                confirm.setDefaultButton(QMessageBox.StandardButton.Yes)
+                if confirm.exec() != QMessageBox.StandardButton.Yes:
+                    return
+
+                requeued = state.retry_failed()
+            except Exception as exc:
+                QMessageBox.critical(self, "Retry Failed Uploads", str(exc))
+                return
+            finally:
+                state.close()
+
+            self._refresh_status_tabs()
+            running = " Sync is running and will pick them up." if self.worker is not None else ""
+            self.status.setText(f"Requeued {requeued} failed item(s).{running}")
 
         def _reset(self) -> None:
             if self.worker is not None:
@@ -664,6 +712,7 @@ def run_gui(config_path: Path) -> int:
                 for path, progress in self._upload_progress.items()
                 if path in uploading_paths
             }
+            self.retry_failed.setEnabled(bool(rows_by_status.get(FileStatus.FAILED)))
             for index, status in enumerate(STATUS_TAB_ORDER):
                 rows = rows_by_status.get(status, [])
                 self.status_tabs.setTabText(index, _status_tab_label(status, len(rows)))
@@ -754,6 +803,25 @@ def _record_status_text(record: QueueRecord) -> str:
     if not detail or detail.lower() == label.lower() or detail.lower() == record.status.value.lower():
         return label
     return f"{label}: {detail}"
+
+
+def _format_size(count: int) -> str:
+    value = float(max(0, count))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def _retry_summary_lines(records: list[QueueRecord], limit: int = 20) -> list[str]:
+    lines = [
+        f"{_format_size(record.size)}\t{record.path.name}\t{(record.last_error or '').strip()}"
+        for record in sorted(records, key=lambda record: record.size, reverse=True)[:limit]
+    ]
+    if len(records) > limit:
+        lines.append(f"... and {len(records) - limit} more")
+    return lines
 
 
 def _mime_has_local_directory(mime_data) -> bool:  # noqa: ANN001

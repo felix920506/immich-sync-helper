@@ -7,8 +7,10 @@ from unittest import mock
 
 from immich_sync_helper.config import AppConfig, load_config, save_config
 from immich_sync_helper.gui.app import (
+    _format_size,
     _looks_like_auth_failure,
     _record_status_text,
+    _retry_summary_lines,
     _status_tab_label,
     reset_app_state,
 )
@@ -27,6 +29,20 @@ class GuiHelperTests(unittest.TestCase):
     def test_status_tab_label_includes_count(self) -> None:
         self.assertEqual(_status_tab_label(FileStatus.UPLOADED, 61), "Uploaded (61)")
         self.assertEqual(_status_tab_label(FileStatus.REMOTE_TRASHED, 2), "Remote Trashed (2)")
+
+    def test_format_size_scales_units(self) -> None:
+        self.assertEqual(_format_size(0), "0.0 B")
+        self.assertEqual(_format_size(1536), "1.5 KB")
+        self.assertEqual(_format_size(3 * 1024 ** 3), "3.0 GB")
+
+    def test_retry_summary_lists_biggest_first_and_truncates(self) -> None:
+        records = [_record(FileStatus.FAILED, "boom", size=index) for index in range(1, 26)]
+        lines = _retry_summary_lines(records, limit=3)
+
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], "25.0 B\tphoto.jpg\tboom")
+        self.assertEqual(lines[1], "24.0 B\tphoto.jpg\tboom")
+        self.assertEqual(lines[-1], "... and 22 more")
 
     def test_record_status_text_is_populated_for_all_statuses(self) -> None:
         self.assertEqual(_record_status_text(_record(FileStatus.PENDING)), "Pending")
@@ -113,11 +129,11 @@ class GuiHelperTests(unittest.TestCase):
             )
 
 
-def _record(status: FileStatus, message: str | None = None) -> QueueRecord:
+def _record(status: FileStatus, message: str | None = None, *, size: int = 1) -> QueueRecord:
     return QueueRecord(
         local_id="local-id",
         path=Path("/tmp/photo.jpg"),
-        size=1,
+        size=size,
         mtime_ns=1,
         ctime_ns=1,
         sha1="sha1",

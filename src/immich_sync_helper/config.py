@@ -30,7 +30,11 @@ class AppConfig:
     recursive: bool = True
     include_hidden: bool = False
     ignore_globs: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_GLOBS))
-    settle_seconds: float = 3.0
+    settle_seconds: float = 10.0
+    settle_seconds_per_gb: float = 30.0
+    settle_max_seconds: float = 900.0
+    verify_file_closed: bool = True
+    upload_retries: int = 4
     concurrency: int = 4
     backend: str = "api"
     log_level: str = "INFO"
@@ -144,7 +148,11 @@ def load_config(path: Path | None = None) -> AppConfig:
         recursive=bool(raw.get("recursive", True)),
         include_hidden=bool(raw.get("include_hidden", False)),
         ignore_globs=[str(item) for item in raw.get("ignore_globs", DEFAULT_IGNORE_GLOBS)],
-        settle_seconds=float(raw.get("settle_seconds", 3.0)),
+        settle_seconds=float(raw.get("settle_seconds", 10.0)),
+        settle_seconds_per_gb=float(raw.get("settle_seconds_per_gb", 30.0)),
+        settle_max_seconds=float(raw.get("settle_max_seconds", 900.0)),
+        verify_file_closed=bool(raw.get("verify_file_closed", True)),
+        upload_retries=max(0, int(raw.get("upload_retries", 4))),
         concurrency=max(1, int(raw.get("concurrency", 4))),
         backend=str(raw.get("backend", "api")),
         log_level=str(raw.get("log_level", "INFO")),
@@ -177,6 +185,10 @@ def _to_toml(config: AppConfig) -> str:
         f"include_hidden = {_toml_bool(config.include_hidden)}",
         f"ignore_globs = {_toml_list(config.ignore_globs)}",
         f"settle_seconds = {float(config.settle_seconds):g}",
+        f"settle_seconds_per_gb = {float(config.settle_seconds_per_gb):g}",
+        f"settle_max_seconds = {float(config.settle_max_seconds):g}",
+        f"verify_file_closed = {_toml_bool(config.verify_file_closed)}",
+        f"upload_retries = {int(config.upload_retries)}",
         f"concurrency = {int(config.concurrency)}",
         f"backend = {json.dumps(config.backend)}",
         f"log_level = {json.dumps(config.log_level)}",

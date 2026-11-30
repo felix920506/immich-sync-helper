@@ -58,7 +58,7 @@ class SyncEngineTests(unittest.TestCase):
                         )
                     }
                 )
-                engine = SyncEngine(AppConfig(concurrency=1), store, backend)
+                engine = SyncEngine(_settled_config(concurrency=1), store, backend)
 
                 self.assertEqual(engine.process_once(), 1)
 
@@ -88,7 +88,7 @@ class SyncEngineTests(unittest.TestCase):
                     },
                     upload_asset_id="asset-2",
                 )
-                engine = SyncEngine(AppConfig(concurrency=1), store, backend)
+                engine = SyncEngine(_settled_config(concurrency=1), store, backend)
 
                 self.assertEqual(_run_until_processed(engine, 1), 1)
 
@@ -100,6 +100,11 @@ class SyncEngineTests(unittest.TestCase):
             finally:
                 engine.close()
                 store.close()
+
+
+def _settled_config(**changes) -> AppConfig:
+    """A config whose stability gate passes immediately, for fresh temp files."""
+    return AppConfig(settle_seconds=0.0, settle_seconds_per_gb=0.0, verify_file_closed=False, **changes)
 
 
 def _run_until_processed(engine: SyncEngine, expected: int, *, timeout: float = 2.0) -> int:

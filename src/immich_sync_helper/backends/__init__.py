@@ -36,6 +36,7 @@ def create_backend(
     server_url: str,
     credentials: ResolvedCredentials | None = None,
     api_key: str | None = None,
+    retries: int = 4,
 ) -> UploadBackend:
     credentials = credentials or ResolvedCredentials(api_key=api_key)
     normalized = kind.strip().lower()
@@ -47,7 +48,7 @@ def create_backend(
                 "No Immich auth configured; run `immich-sync-helper login --url URL --api-key KEY` "
                 "or `immich-sync-helper login --url URL --email EMAIL`"
             )
-        return ImmichApiBackend(server_url=server_url, credentials=credentials)
+        return ImmichApiBackend(server_url=server_url, credentials=credentials, retries=retries)
     if normalized == "cli":
         from .cli_backend import ImmichCliBackend
 

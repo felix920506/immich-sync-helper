@@ -99,3 +99,49 @@ For headless macOS startup:
 ```sh
 immich-sync-helper service install
 ```
+
+## Large Files
+
+Immich has no resumable upload API: a file is one `POST /api/assets` request, so
+a dropped connection means starting over from byte zero. Multi-GB screen
+recordings can take hours at typical upstream bandwidth, which is long enough
+that a network blip is close to guaranteed. Two settings govern how the helper
+copes.
+
+**Retries.** `upload_retries` (default `4`) is how many times a single upload is
+re-sent after a transport failure — a reset connection, a timeout, a server that
+disconnects mid-body. These retries happen inside one queue attempt, so a
+transfer survives blips without burning the queue's own attempt budget. Each
+upload logs its duration and throughput, and an aborted one logs how far it got.
+
+**Settling.** A file is never hashed or uploaded while something may still be
+writing to it. Before either, the helper requires the file to have been
+untouched for a quiet period, and — for recently touched files — confirms via
+`lsof` that no other process holds it open for writing.
+
+The quiet period scales with size, because a recorder writes to a large file for
+as long as the recording lasts:
+
+```
+quiet = min(settle_max_seconds, settle_seconds + settle_seconds_per_gb × size_in_GiB)
+```
+
+| setting | default | meaning |
+| --- | --- | --- |
+| `settle_seconds` | `10` | baseline quiet period for any file |
+| `settle_seconds_per_gb` | `30` | extra quiet period per GiB |
+| `settle_max_seconds` | `900` | cap on the quiet period |
+| `verify_file_closed` | `true` | also check `lsof` for other writers |
+| `upload_retries` | `4` | transport retries per upload |
+
+With the defaults a screenshot waits ~10s, an 8 GB recording ~4 minutes, and
+anything from 30 GB up waits the 15-minute cap. A file that is not ready yet is
+put back in the queue without spending an attempt. If a file changes between
+being hashed and being uploaded, it is re-hashed rather than uploaded with a
+checksum that no longer matches its contents.
+
+**Retry Failed.** A file that fails five queue attempts is never offered again,
+which a long upload can reach on transport failures alone. The GUI's *Retry
+Failed* button requeues every failed item and clears its attempt count and
+backoff; it is enabled only when something has failed, and works while a sync is
+running.

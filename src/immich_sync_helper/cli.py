@@ -244,6 +244,7 @@ def _build_runtime(
         config.backend,
         server_url=config.normalized_server_url,
         credentials=credentials,
+        retries=config.upload_retries,
     )
     state = StateStore(config.resolved_state_db)
     engine = SyncEngine(config, state, backend)

@@ -12,7 +12,7 @@ from .backends import UploadBackend
 from .config import AppConfig, normalize_watch_path
 from .media import is_ignored, is_supported_media
 from .models import FileStatus, RejectReason, UploadAction, UploadCandidate, UploadResult
-from .scanner import scan_roots, snapshot_file, wait_until_stable
+from .scanner import Stability, check_stable, scan_roots, snapshot_file
 from .state import StateStore
 
 
@@ -39,6 +39,7 @@ class SyncEngine:
         self._executor: ThreadPoolExecutor | None = None
         self._executor_workers = 0
         self._inflight: dict[Future, UploadCandidate] = {}
+        self._unsettled: dict[Path, float] = {}
 
     def set_paused(self, paused: bool) -> None:
         if self.paused == paused:
@@ -51,6 +52,9 @@ class SyncEngine:
             self._executor.shutdown(wait=True)
             self._executor = None
         self._inflight.clear()
+        closer = getattr(self.backend, "close", None)
+        if callable(closer):
+            closer()
 
     def _upload_executor(self) -> ThreadPoolExecutor:
         workers = max(1, self.config.concurrency)
@@ -68,7 +72,7 @@ class SyncEngine:
 
     def initial_scan(self) -> int:
         count = 0
-        for snapshot in scan_roots(self.config):
+        for snapshot in scan_roots(self.config, on_unsettled=self._defer_unsettled):
             if self.state.upsert_snapshot(snapshot):
                 count += 1
         self._emit("scan-complete", f"{count} changed files")
@@ -97,6 +101,7 @@ class SyncEngine:
             return processed
 
         candidates = self.state.next_candidates(free_slots)
+        candidates = [c for c in candidates if self._is_ready_to_upload(c)]
         if not candidates:
             return processed
 
@@ -121,6 +126,34 @@ class SyncEngine:
             self._inflight[future] = candidate
 
         return processed
+
+    def _is_ready_to_upload(self, candidate: UploadCandidate) -> bool:
+        """Re-check the file just before uploading it.
+
+        `next_candidates` hands back the snapshot taken when the file was
+        scanned, which may be minutes or hours old. Uploading a file another
+        process is still appending to sends a Content-Length that the stream
+        cannot honour, so verify both that the file has settled and that it is
+        byte-for-byte what we hashed.
+        """
+        if not candidate.path.exists():
+            self.state.mark_missing([candidate.path])
+            return False
+
+        stability = check_stable(candidate.path, self.config)
+        if not stability.ready:
+            self.state.defer(candidate, stability.retry_after, f"waiting: {stability.reason}")
+            self.logger.info("deferring %s: %s", candidate.path, stability.reason)
+            return False
+
+        if stability.size != candidate.size or stability.mtime_ns != candidate.mtime_ns:
+            # It changed after we hashed it; re-scan so the sha1 matches the bytes.
+            self.state.defer(candidate, 0.0, "waiting: file changed since it was hashed")
+            self.logger.info("re-scanning %s: changed since it was hashed", candidate.path)
+            self.enqueue_path(candidate.path)
+            return False
+
+        return True
 
     def _make_progress_reporter(self, candidate: UploadCandidate) -> Callable[[int, int], None]:
         path = str(candidate.path)
@@ -157,8 +190,20 @@ class SyncEngine:
         return processed
 
     def tick(self) -> int:
+        self._requeue_settled()
         self.drain_incoming(timeout=0.1)
         return self.process_once()
+
+    def _defer_unsettled(self, path: Path, stability: Stability) -> None:
+        self._unsettled[path] = time.monotonic() + max(1.0, stability.retry_after)
+        self.logger.debug("not settled yet %s: %s", path, stability.reason)
+
+    def _requeue_settled(self) -> None:
+        now = time.monotonic()
+        due = [path for path, retry_at in self._unsettled.items() if retry_at <= now]
+        for path in due:
+            del self._unsettled[path]
+            self._incoming.put(path)
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
         stop_event = stop_event or threading.Event()
@@ -232,8 +277,13 @@ class SyncEngine:
             return
         if not is_supported_media(resolved):
             return
-        if not wait_until_stable(resolved, self.config.settle_seconds):
+
+        stability = check_stable(resolved, self.config)
+        if not stability.ready:
+            # Don't hash a file that is still being written; look again later.
+            self._defer_unsettled(resolved, stability)
             return
+        self._unsettled.pop(resolved, None)
 
         snapshot = snapshot_file(resolved)
         if snapshot and self.state.upsert_snapshot(snapshot):
