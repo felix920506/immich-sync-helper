@@ -7,7 +7,13 @@ from unittest import mock
 
 from immich_sync_helper.config import AppConfig, load_config, save_config
 from immich_sync_helper.gui.app import (
+    _activity_entry,
+    _batch_progress,
+    _connected_text,
     _format_size,
+    _overview_status,
+    _reveal_command,
+    _server_host,
     _looks_like_auth_failure,
     _record_status_text,
     _retry_summary_lines,
@@ -49,6 +55,49 @@ class GuiHelperTests(unittest.TestCase):
         self.assertEqual(_record_status_text(_record(FileStatus.UPLOADED)), "Uploaded")
         self.assertEqual(_record_status_text(_record(FileStatus.DUPLICATE, "duplicate")), "Duplicate")
         self.assertEqual(_record_status_text(_record(FileStatus.FAILED, "network error")), "Failed: network error")
+
+    def test_batch_progress_counts_how_far_the_queue_shrank(self) -> None:
+        self.assertEqual(_batch_progress(None, 10, 0), (0, 10))
+        self.assertEqual(_batch_progress(10, 7, 0), (3, 10))
+        # New files arriving grow the backlog without losing what was done.
+        self.assertEqual(_batch_progress(7, 9, 3), (3, 12))
+        self.assertEqual(_batch_progress(9, 0, 3), (0, 0))
+
+    def test_overview_status_describes_each_state(self) -> None:
+        base = dict(
+            syncing=True, paused=False, background=False, service_installed=False,
+            queued=0, uploading=0, failed=0, folders=2,
+        )
+        self.assertEqual(_overview_status(**base)[:2], ("success", "Up to date"))
+        self.assertEqual(_overview_status(**{**base, "queued": 3, "uploading": 1})[1], "Uploading 3 files")
+        self.assertEqual(_overview_status(**{**base, "queued": 1})[1], "1 file queued")
+        self.assertEqual(_overview_status(**{**base, "paused": True, "queued": 2})[:2], ("warning", "Paused"))
+        self.assertEqual(_overview_status(**{**base, "failed": 2})[:2], ("danger", "Up to date, with errors"))
+        stopped = _overview_status(**{**base, "syncing": False, "folders": 0})
+        self.assertEqual(stopped[1], "Not syncing")
+        self.assertIn("Add a folder", stopped[2])
+        self.assertIn("Background sync", _overview_status(**{**base, "background": True, "queued": 1})[2])
+
+    def test_activity_entry_formats_engine_events(self) -> None:
+        self.assertEqual(_activity_entry("uploaded", "/a/b/photo.jpg"), ("success", "Uploaded photo.jpg"))
+        self.assertEqual(
+            _activity_entry("failed", "/a/b/photo.jpg: boom: bad"),
+            ("danger", "Couldn't upload photo.jpg: boom: bad"),
+        )
+        self.assertEqual(_activity_entry("failed", "preflight failed: timeout"), ("danger", "preflight failed: timeout"))
+        self.assertIsNone(_activity_entry("progress", "x"))
+        self.assertIsNone(_activity_entry("connecting", ""))
+
+    def test_server_and_platform_helpers(self) -> None:
+        self.assertEqual(_server_host("http://photos.local:2283"), "photos.local:2283")
+        self.assertEqual(_server_host(""), "")
+        self.assertEqual(
+            _connected_text("Immich 1.130.2", "http://photos.local:2283"),
+            "Connected to photos.local:2283 (Immich 1.130.2)",
+        )
+        self.assertEqual(_reveal_command("/x/y.jpg", "darwin"), ["open", "-R", "/x/y.jpg"])
+        self.assertEqual(_reveal_command("C:\\y.jpg", "win32"), ["explorer", "/select,C:\\y.jpg"])
+        self.assertIsNone(_reveal_command("/x/y.jpg", "linux"))
 
     def test_reset_app_state_clears_config_credentials_and_local_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
