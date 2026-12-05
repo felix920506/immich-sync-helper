@@ -48,9 +48,15 @@ class SyncLock:
         except OSError:
             os.close(fd)
             return False
-        # Record the holder's PID for anyone inspecting the file.
+        # Record the holder's PID for anyone inspecting the file. Windows
+        # won't let other processes read a locked byte range, so the PID also
+        # goes in a sidecar file that `lock_holder_pid` can read everywhere.
         os.ftruncate(fd, 0)
         os.write(fd, str(os.getpid()).encode())
+        try:
+            pid_path_for(self.path).write_text(str(os.getpid()), encoding="ascii")
+        except OSError:
+            pass
         self._fd = fd
         return True
 
@@ -58,6 +64,12 @@ class SyncLock:
         if self._fd is None:
             return
         fd, self._fd = self._fd, None
+        pid_file = pid_path_for(self.path)
+        try:
+            if pid_file.read_text(encoding="ascii").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -81,6 +93,25 @@ class SyncLock:
 
     def __exit__(self, *exc_info: object) -> None:
         self.release()
+
+
+def pid_path_for(lock_path: Path) -> Path:
+    return lock_path.with_name(lock_path.name + ".pid")
+
+
+def _read_pid(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if text.isdigit() and int(text) > 0 else None
+
+
+def lock_holder_pid(path: Path) -> int | None:
+    """PID of the process holding the lock at `path`, or None if it is free or unknown."""
+    if not is_locked(path):
+        return None
+    return _read_pid(pid_path_for(path)) or _read_pid(path)
 
 
 def is_locked(path: Path) -> bool:

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .lock import is_locked, lock_path_for, tray_lock_path_for
+from .lock import is_locked, lock_holder_pid, lock_path_for, tray_lock_path_for
 from .paths import APP_SLUG, default_config_path, default_log_path
 
 CLI_EXECUTABLE_NAME = "immich-sync-helper"
@@ -113,6 +113,14 @@ class ServiceManager(Protocol):
     def is_installed(self) -> bool: ...
 
     def is_running(self, *, config_path: Path | None = None) -> bool | None: ...
+
+    def start(self, *, config_path: Path | None = None) -> None:
+        """Start the installed job now, without changing whether it runs at login."""
+        ...
+
+    def stop(self, *, config_path: Path | None = None) -> None:
+        """Stop the job until it is started again or the next login."""
+        ...
 
 
 # --------------------------------------------------------------------- macOS
@@ -207,6 +215,29 @@ class LaunchAgentManager:
         completed = self.run(["launchctl", "print", f"{self._domain}/{self.label}"])
         return completed.returncode == 0 and "state = running" in completed.stdout
 
+    def start(self, *, config_path: Path | None = None) -> None:
+        del config_path
+        if not self.is_installed():
+            raise RuntimeError(f"The {self.kind} is not installed.")
+        target = f"{self._domain}/{self.label}"
+        if self.run(["launchctl", "print", target]).returncode == 0:
+            # Loaded but idle (e.g. a tray icon that was quit): run it again.
+            _check(self.run(["launchctl", "kickstart", target]), "launchctl kickstart")
+            return
+        # Not loaded (stopped earlier): loading it starts it (RunAtLoad).
+        for attempt in range(10):
+            completed = self.run(["launchctl", "bootstrap", self._domain, str(self.plist_path)])
+            if completed.returncode == 0:
+                return
+            time.sleep(0.5)
+        _check(completed, "launchctl bootstrap")
+
+    def stop(self, *, config_path: Path | None = None) -> None:
+        del config_path
+        # Unloading stops it for good; just killing it would make launchd
+        # restart the KeepAlive sync job. It loads again at the next login.
+        self.run(["launchctl", "bootout", f"{self._domain}/{self.label}"])
+
 
 # --------------------------------------------------------------------- Linux
 
@@ -299,6 +330,16 @@ class SystemdUserServiceManager:
         if not self._has_systemctl():
             return None
         return self._systemctl("is-active", "--quiet", self.unit_name).returncode == 0
+
+    def start(self, *, config_path: Path | None = None) -> None:
+        del config_path
+        self._require_systemctl()
+        _check(self._systemctl("start", self.unit_name), "systemctl start")
+
+    def stop(self, *, config_path: Path | None = None) -> None:
+        del config_path
+        self._require_systemctl()
+        _check(self._systemctl("stop", self.unit_name), "systemctl stop")
 
 
 # ------------------------------------------------------------------- Windows
@@ -393,6 +434,15 @@ class WindowsRunKeyManager:
             return is_locked(tray_lock_path_for(state_db))
         return is_locked(lock_path_for(state_db))
 
+    def start(self, *, config_path: Path | None = None) -> None:
+        if self.is_running(config_path=config_path):
+            return
+        (self.launch or _launch_detached)(self.command(config_path=config_path))
+
+    def stop(self, *, config_path: Path | None = None) -> None:
+        # Nothing supervises it, so stop whichever process holds its lock.
+        _stop_lock_holder(_lock_for(self.subcommand, config_path))
+
 
 def _launch_detached(command: list[str]) -> None:
     flags = 0
@@ -402,14 +452,20 @@ def _launch_detached(command: list[str]) -> None:
             | subprocess.CREATE_NEW_PROCESS_GROUP
             | subprocess.CREATE_NO_WINDOW
         )
-    subprocess.Popen(
+    process = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
         creationflags=flags,
+        # Its own session, so it outlives this process and its terminal.
+        start_new_session=sys.platform != "win32",
     )
+    # Reap it when it exits, so a long-lived GUI doesn't collect zombies.
+    import threading
+
+    threading.Thread(target=process.wait, name="reap-child", daemon=True).start()
 
 
 # ------------------------------------------------------- Linux (desktop login)
@@ -488,6 +544,61 @@ class XdgAutostartManager:
         except Exception:
             return None
         return is_locked(tray_lock_path_for(state_db))
+
+    def start(self, *, config_path: Path | None = None) -> None:
+        if self.is_running(config_path=config_path):
+            return
+        (self.launch or _launch_detached)(self.command(config_path=config_path))
+
+    def stop(self, *, config_path: Path | None = None) -> None:
+        _stop_lock_holder(_lock_for("tray", config_path))
+
+
+def _lock_for(subcommand: str, config_path: Path | None) -> Path:
+    from .config import load_config
+
+    state_db = load_config(config_path or default_config_path()).resolved_state_db
+    return tray_lock_path_for(state_db) if subcommand == "tray" else lock_path_for(state_db)
+
+
+def _lock_released(lock_path: Path, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while is_locked(lock_path):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def _stop_lock_holder(lock_path: Path, *, timeout: float = 15.0) -> None:
+    """Ask the process holding `lock_path` to exit and wait until it has.
+
+    Waits on the lock rather than the PID: the OS drops the lock as soon as
+    the process exits, while an unreaped child of ours would still look alive.
+    """
+    import signal
+
+    pid = lock_holder_pid(lock_path)
+    if pid is None:
+        if is_locked(lock_path):
+            raise RuntimeError("Couldn't tell which process is syncing, so it wasn't stopped.")
+        return
+    if pid == os.getpid():
+        raise RuntimeError("This process holds the lock itself; stop it from here instead.")
+    try:
+        os.kill(pid, signal.SIGTERM)  # TerminateProcess on Windows
+    except OSError:
+        pass
+    if _lock_released(lock_path, timeout):
+        return
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        if _lock_released(lock_path, 5.0):
+            return
+    raise RuntimeError(f"Process {pid} didn't stop.")
 
 
 # ------------------------------------------------------------------- factory

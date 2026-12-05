@@ -35,7 +35,8 @@ from immich_sync_helper.logging_setup import configure_logging
 from immich_sync_helper.models import FileStatus, QueueRecord, UploadCandidate, UploadResult
 from immich_sync_helper.paths import default_log_path
 from immich_sync_helper.scanner import scan_roots
-from immich_sync_helper.service import ServiceManager, service_manager, tray_autostart_manager
+from immich_sync_helper import control
+from immich_sync_helper.service import ServiceManager, service_manager, tray_autostart_manager, tray_available
 from immich_sync_helper.state import StateStore
 from immich_sync_helper.sync import SyncEngine
 from immich_sync_helper.version import current_version
@@ -45,6 +46,13 @@ from immich_sync_helper.watcher import FolderWatcher
 def _optional_service_manager() -> ServiceManager | None:
     try:
         return service_manager()
+    except RuntimeError:
+        return None
+
+
+def _optional_tray_manager() -> ServiceManager | None:
+    try:
+        return tray_autostart_manager()
     except RuntimeError:
         return None
 
@@ -115,6 +123,7 @@ def run_gui(config_path: Path) -> int:
             QScrollArea,
             QSpinBox,
             QStackedWidget,
+            QSystemTrayIcon,
             QTableView,
             QVBoxLayout,
             QWidget,
@@ -501,6 +510,8 @@ def run_gui(config_path: Path) -> int:
             self.setIcon(theme.icon(self.icon_name, p.text if self.isChecked() else p.muted, 18))
 
     class MainWindow(QMainWindow):
+        _task_finished = Signal(object, object, str)
+
         def __init__(self, path: Path, palette_theme):  # noqa: ANN001
             super().__init__()
             self.config_path = path
@@ -514,6 +525,9 @@ def run_gui(config_path: Path) -> int:
             self._auth_configured = False
             self._stopping = False
             self._force_close = False
+            self._task_running = False
+            self._after_worker = None
+            self._last_sync_status: control.ComponentStatus | None = None
             self._settings = QSettings("Immich Sync Helper", "Immich Sync Helper")
             self.setWindowTitle("Immich Sync Helper")
             self.setWindowIcon(theme.app_icon())
@@ -523,6 +537,7 @@ def run_gui(config_path: Path) -> int:
             self._restore_geometry()
             self._load()
             self.theme.changed.connect(self._restyle)
+            self._task_finished.connect(self._on_task_finished)
             self._restyle()
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._refresh_status_tabs)
@@ -654,10 +669,13 @@ def run_gui(config_path: Path) -> int:
             self.hero_title = label("Not syncing", "HeroTitle")
             top.addWidget(self.hero_title, stretch=1)
             self.start = primary("Start Sync")
+            self.start.setToolTip("Sync from this window while it is open")
+            self.start_background = button("Run in Background")
+            self.start_background.setToolTip("Keep syncing after this window is closed")
             self.pause = button("Pause")
             self.stop = button("Stop")
-            for control in (self.pause, self.stop, self.start):
-                top.addWidget(control)
+            for hero_button in (self.pause, self.stop, self.start_background, self.start):
+                top.addWidget(hero_button)
             hero_layout.addLayout(top)
             self.hero_detail = label("", "Muted", wrap=True)
             hero_layout.addWidget(self.hero_detail)
@@ -741,7 +759,8 @@ def run_gui(config_path: Path) -> int:
 
             self.start.clicked.connect(self._start)
             self.pause.clicked.connect(self._pause)
-            self.stop.clicked.connect(self._stop)
+            self.stop.clicked.connect(self._stop_clicked)
+            self.start_background.clicked.connect(self._start_background)
             return page
 
         def _build_files(self) -> QWidget:
@@ -913,19 +932,10 @@ def run_gui(config_path: Path) -> int:
             )
             body.addWidget(sync_card)
 
-            background_card, background = card()
-            background.addWidget(label("Background", "SectionTitle"))
             self.service_manager = _optional_service_manager()
-            self.start_at_login = ToggleSwitch()
-            hint = "Keeps uploading after you close this window, and starts whenever you log in."
-            if self.service_manager is None:
-                self.start_at_login.setEnabled(False)
-                hint = "Not supported on this system."
-            else:
-                self.start_at_login.setChecked(self.service_manager.is_installed())
-                self.start_at_login.setToolTip(f"Installs a {self.service_manager.kind}")
-            background.addLayout(setting_row("Sync in the background", hint, self.start_at_login))
-            body.addWidget(background_card)
+            self.tray_manager = _optional_tray_manager()
+            body.addWidget(self._build_background_card())
+            body.addWidget(self._build_tray_card())
 
             updates_card, updates = card()
             updates.addWidget(label("Updates", "SectionTitle"))
@@ -970,11 +980,99 @@ def run_gui(config_path: Path) -> int:
             self.backend.currentIndexChanged.connect(self._on_settings_changed)
             self.concurrency.valueChanged.connect(self._on_settings_changed)
             self.start_at_login.toggled.connect(self._set_start_at_login)
+            self.tray_at_login.toggled.connect(self._set_tray_at_login)
+            self.bg_start.clicked.connect(self._start_background)
+            self.bg_stop.clicked.connect(self._stop_background)
+            self.bg_restart.clicked.connect(self._restart_background)
+            self.tray_show.clicked.connect(self._show_tray)
+            self.tray_quit.clicked.connect(self._quit_tray)
             self.auto_update.toggled.connect(self._set_auto_update)
             self.check_updates.clicked.connect(self._check_updates)
             self.trash_remote.clicked.connect(self._trash_remote_watch_assets)
             self.reset.clicked.connect(self._reset)
             return page
+
+        @staticmethod
+        def _card_header(title: str) -> tuple[QHBoxLayout, StatusDot, QLabel]:
+            header = QHBoxLayout()
+            header.setSpacing(8)
+            header.addWidget(label(title, "SectionTitle"), stretch=1)
+            dot = StatusDot(8)
+            header.addWidget(dot, alignment=Qt.AlignmentFlag.AlignVCenter)
+            state = label("", "Muted")
+            header.addWidget(state)
+            return header, dot, state
+
+        def _build_background_card(self) -> QWidget:
+            frame, layout = card()
+            header, self.bg_dot, self.bg_state = self._card_header("Background sync")
+            layout.addLayout(header)
+            self.bg_detail = label(
+                "Uploads new photos and videos without this window. It keeps going after you "
+                "close the window, and the tray icon shows what it is doing.",
+                "Hint",
+                wrap=True,
+            )
+            layout.addWidget(self.bg_detail)
+            self.start_at_login = ToggleSwitch()
+            if self.service_manager is None:
+                self.start_at_login.setEnabled(False)
+                hint = "Not supported on this system."
+            else:
+                self.start_at_login.setChecked(self.service_manager.is_installed())
+                hint = f"Installs a {self.service_manager.kind}, and shows the {_tray_name(sys.platform)} at login too."
+                self.start_at_login.setToolTip(self.service_manager.location)
+            layout.addLayout(setting_row("Start at login", hint, self.start_at_login))
+            layout.addWidget(divider())
+            buttons = QHBoxLayout()
+            self.bg_start = button("Start")
+            self.bg_stop = button("Stop")
+            self.bg_restart = button("Restart")
+            self.bg_restart.setToolTip("Stop and start again, e.g. so changed settings take effect")
+            for control_button in (self.bg_start, self.bg_stop, self.bg_restart):
+                buttons.addWidget(control_button)
+            buttons.addStretch(1)
+            open_log = button("Open Log", "Flat")
+            open_log.clicked.connect(
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(default_log_path())))
+            )
+            buttons.addWidget(open_log)
+            layout.addLayout(buttons)
+            return frame
+
+        def _build_tray_card(self) -> QWidget:
+            name = _tray_name(sys.platform)
+            frame, layout = card()
+            header, self.tray_dot, self.tray_state = self._card_header(name.capitalize())
+            layout.addLayout(header)
+            self.tray_supported = tray_available() and QSystemTrayIcon.isSystemTrayAvailable()
+            layout.addWidget(
+                label(
+                    f"Shows whether sync is running in the {_tray_area(sys.platform)}, with pause, "
+                    "retry and a shortcut to this window."
+                    if self.tray_supported
+                    else f"No {_tray_area(sys.platform)} is available in this desktop session."
+                    + (" On GNOME, install the AppIndicator extension." if sys.platform.startswith("linux") else ""),
+                    "Hint",
+                    wrap=True,
+                )
+            )
+            self.tray_at_login = ToggleSwitch()
+            if self.tray_manager is None or not self.tray_supported:
+                self.tray_at_login.setEnabled(False)
+            else:
+                self.tray_at_login.setChecked(self.tray_manager.is_installed())
+                self.tray_at_login.setToolTip(self.tray_manager.location)
+            layout.addLayout(setting_row("Show at login", "", self.tray_at_login))
+            layout.addWidget(divider())
+            buttons = QHBoxLayout()
+            self.tray_show = button("Show Icon")
+            self.tray_quit = button("Quit Icon")
+            buttons.addWidget(self.tray_show)
+            buttons.addWidget(self.tray_quit)
+            buttons.addStretch(1)
+            layout.addLayout(buttons)
+            return frame
 
         # -------------------------------------------------------------- navigation
 
@@ -1049,43 +1147,198 @@ def run_gui(config_path: Path) -> int:
         def _set_auto_update(self, enabled: bool) -> None:
             update_config(self.config_path, check_for_updates=enabled)
 
+        # -------------------------------------------------------------- background sync & tray
+
+        def _run_task(self, busy: str, work, done: str, on_done=None, title: str = "Background Sync") -> None:  # noqa: ANN001
+            """Run `work` off the UI thread; launchctl, systemctl and waiting for exit can take seconds."""
+            if self._task_running:
+                return
+            self._task_running = True
+            self._notify(busy, 0)
+            self._update_management()
+
+            def run() -> None:
+                try:
+                    work()
+                except Exception as exc:  # noqa: BLE001
+                    self._task_finished.emit(on_done, str(exc), title)
+                else:
+                    self._task_finished.emit(on_done, None, done)
+
+            threading.Thread(target=run, name="service-task", daemon=True).start()
+
+        def _on_task_finished(self, on_done, error: str | None, text: str) -> None:  # noqa: ANN001
+            self._task_running = False
+            if error is not None:
+                self.statusBar().clearMessage()
+                QMessageBox.critical(self, text, error)
+            else:
+                self._notify(text, 10000)
+                if on_done is not None:
+                    on_done()
+            self._refresh_status_tabs()
+
+        def _after_window_sync(self, then) -> None:  # noqa: ANN001
+            """Stop syncing in this window, then run `then` once its lock is released."""
+            if self.worker is None:
+                then()
+                return
+            self._after_worker = then
+            self._stop()
+
+        def _confirm_handoff(self, action: str) -> bool:
+            if self.worker is None:
+                return True
+            answer = QMessageBox.question(
+                self,
+                "Sync Is Running in This Window",
+                f"This window is syncing. Stop it here and {action}?\n\n"
+                "Uploads in progress finish first; the rest continue in the background.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            return answer == QMessageBox.StandardButton.Yes
+
+        def _ready_for_background(self) -> bool:
+            try:
+                self._save()
+                problem = control.sync_not_ready_reason(self.config_path)
+            except Exception as exc:  # noqa: BLE001
+                problem = str(exc)
+            if problem:
+                QMessageBox.information(self, "Background Sync", problem)
+                return False
+            return True
+
         def _set_start_at_login(self, enabled: bool) -> None:
             manager = self.service_manager
             if manager is None:
                 return
+            if not enabled:
+                def uninstall() -> None:
+                    manager.uninstall(unload=True)
+                    if self.tray_manager is not None:
+                        self.tray_manager.uninstall(unload=False)
+
+                self._run_task(
+                    "Turning off background sync…",
+                    uninstall,
+                    "Background sync stopped and won't start at login.",
+                )
+                return
+            if not self._ready_for_background() or not self._confirm_handoff("run it in the background"):
+                self._update_management()
+                return
+
+            def install() -> None:
+                manager.install(config_path=self.config_path, load=True)
+                # The tray icon is the service's visible face: status, pause
+                # and retry without opening this window.
+                if self.tray_manager is not None and self.tray_supported:
+                    self.tray_manager.install(config_path=self.config_path, load=False)
+                    control.start_tray(self.config_path, self.tray_manager)
+
+            self._after_window_sync(
+                lambda: self._run_task(
+                    "Starting background sync…",
+                    install,
+                    "Background sync is running and will start at every login. This window shows its progress.",
+                )
+            )
+
+        def _start_background(self) -> None:
+            if not self._ready_for_background() or not self._confirm_handoff("continue in the background"):
+                return
+            self._after_window_sync(
+                lambda: self._run_task(
+                    "Starting background sync…",
+                    lambda: control.start_sync(self.config_path, self.service_manager),
+                    "Background sync is running. You can close this window.",
+                )
+            )
+
+        def _stop_background(self) -> None:
+            installed = self.service_manager is not None and self.service_manager.is_installed()
+            self._run_task(
+                "Stopping background sync…",
+                lambda: control.stop_sync(self.config_path, self.service_manager),
+                "Background sync stopped." + (" It starts again at your next login." if installed else ""),
+            )
+
+        def _restart_background(self) -> None:
+            self._run_task(
+                "Restarting background sync…",
+                lambda: control.restart_sync(self.config_path, self.service_manager),
+                "Background sync restarted.",
+            )
+
+        def _set_tray_at_login(self, enabled: bool) -> None:
+            manager = self.tray_manager
+            if manager is None:
+                return
             try:
                 if enabled:
-                    self._save()
-                    self._require_auth_configured()
-                    if not load_config(self.config_path).watch_paths:
-                        raise ValueError("Add at least one watch folder first.")
-                    if self.worker is not None:
-                        self._stop()
-                    manager.install(config_path=self.config_path, load=True)
-                    # The tray icon is the service's visible face: status,
-                    # pause and retry without opening this window.
-                    tray_autostart_manager().install(config_path=self.config_path, load=True)
-                    self._notify(
-                        "Background sync started and will run at every login. Its icon is in the "
-                        "menu bar / system tray, and this window shows its progress.",
-                        15000,
-                    )
+                    manager.install(config_path=self.config_path, load=False)
                 else:
-                    manager.uninstall(unload=True)
-                    tray_autostart_manager().uninstall(unload=False)
-                    self._notify("Background sync turned off.")
-            except Exception as exc:
-                self.start_at_login.blockSignals(True)
-                self.start_at_login.setChecked(manager.is_installed())
-                self.start_at_login.blockSignals(False)
-                QMessageBox.critical(self, "Sync in the Background", str(exc))
+                    manager.uninstall(unload=False)
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.critical(self, _tray_name(sys.platform).capitalize(), str(exc))
             self._refresh_status_tabs()
 
-        def _background_service_running(self) -> bool:
-            manager = self.service_manager
-            if manager is None or not manager.is_installed():
-                return False
-            return bool(manager.is_running(config_path=self.config_path))
+        def _show_tray(self) -> None:
+            self._run_task(
+                f"Starting the {_tray_name(sys.platform)}…",
+                lambda: control.start_tray(self.config_path, self.tray_manager),
+                f"The {_tray_name(sys.platform)} is in the {_tray_area(sys.platform)}.",
+                title=_tray_name(sys.platform).capitalize(),
+            )
+
+        def _quit_tray(self) -> None:
+            self._run_task(
+                f"Quitting the {_tray_name(sys.platform)}…",
+                lambda: control.stop_tray(self.config_path),
+                f"The {_tray_name(sys.platform)} was closed."
+                + (" It comes back at your next login." if self.tray_at_login.isChecked() else ""),
+                title=_tray_name(sys.platform).capitalize(),
+            )
+
+        def _update_management(
+            self,
+            sync: control.ComponentStatus | None = None,
+            tray: control.ComponentStatus | None = None,
+        ) -> None:
+            if sync is None or tray is None:
+                try:
+                    sync = control.sync_status(self.config_path, self.service_manager)
+                    tray = control.tray_status(self.config_path, self.tray_manager)
+                except Exception:  # noqa: BLE001
+                    return
+            self._last_sync_status = sync
+            busy = self._task_running or self._after_worker is not None
+            here = self.worker is not None
+            elsewhere = sync.running and not here
+            tone, state, detail = _background_sync_state(sync, here=here)
+            self.bg_dot.set_tone(tone)
+            self.bg_state.setText(state)
+            self.bg_detail.setText(detail)
+            self.bg_start.setText("Continue in Background" if here else "Start")
+            self.bg_start.setEnabled(not busy and not elsewhere)
+            self.bg_stop.setEnabled(not busy and elsewhere)
+            self.bg_restart.setEnabled(not busy and elsewhere)
+
+            self.tray_dot.set_tone("success" if tray.running else "")
+            self.tray_state.setText("Running" if tray.running else "Not running")
+            self.tray_show.setEnabled(not busy and self.tray_supported and not tray.running)
+            self.tray_quit.setEnabled(not busy and tray.running)
+
+            for toggle, status, enabled in (
+                (self.start_at_login, sync, self.service_manager is not None),
+                (self.tray_at_login, tray, self.tray_manager is not None and self.tray_supported),
+            ):
+                toggle.blockSignals(True)
+                toggle.setChecked(status.installed)
+                toggle.blockSignals(False)
+                toggle.setEnabled(enabled and not busy)
 
         def _load(self) -> None:
             config = load_config(self.config_path)
@@ -1434,13 +1687,13 @@ def run_gui(config_path: Path) -> int:
         # -------------------------------------------------------------- sync control
 
         def _start(self) -> None:
-            if self._background_service_running():
+            if self._syncing_elsewhere():
                 QMessageBox.information(
                     self,
                     "Background Sync Running",
                     "Background sync is already uploading these folders, and this window "
-                    "shows its progress. Turn off “Sync in the background” in Settings to "
-                    "sync from this window instead.",
+                    "shows its progress. Stop it (Stop button, or Settings → Background sync) "
+                    "to sync from this window instead.",
                 )
                 return
             try:
@@ -1505,6 +1758,12 @@ def run_gui(config_path: Path) -> int:
                 self.stop.setEnabled(False)
                 self.stop.setText("Stopping…")
 
+        def _stop_clicked(self) -> None:
+            if self.worker is not None:
+                self._stop()
+            elif self._syncing_elsewhere():
+                self._stop_background()
+
         def _worker_done(self) -> None:
             self.worker = None
             self.worker_thread = None
@@ -1513,7 +1772,10 @@ def run_gui(config_path: Path) -> int:
             self.stop.setEnabled(True)
             self.stop.setText("Stop")
             self._add_feed("", "Sync stopped")
+            then, self._after_worker = self._after_worker, None
             self._refresh_status_tabs()
+            if then is not None:
+                then()
 
         def _on_worker_connected(self, status: str) -> None:
             self._auth_configured = True
@@ -1627,6 +1889,7 @@ def run_gui(config_path: Path) -> int:
                 config=config,
             )
             self.folders_banner.setVisible(syncing)
+            self._update_management()
 
         def _update_overview(
             self,
@@ -1663,7 +1926,10 @@ def run_gui(config_path: Path) -> int:
             self.start.setEnabled(not syncing)
             self.pause.setVisible(syncing)
             self._update_pause_button(paused)
-            self.stop.setVisible(self.worker is not None)
+            self.stop.setVisible(syncing)
+            self.stop.setEnabled(not self._stopping and not self._task_running)
+            self.start_background.setVisible(not syncing)
+            self.start_background.setEnabled(not self._task_running)
             self.reset.setEnabled(self.worker is None)
 
             previous, done = self._batch
@@ -1837,6 +2103,10 @@ def run_gui(config_path: Path) -> int:
 
         # -------------------------------------------------------------- window
 
+        def _close_now(self) -> None:
+            self._force_close = True
+            self.close()
+
         def _restore_geometry(self) -> None:
             geometry = self._settings.value("main/geometry")
             if geometry is not None:
@@ -1845,16 +2115,33 @@ def run_gui(config_path: Path) -> int:
         def closeEvent(self, event) -> None:  # noqa: ANN001, N802
             queued = self._counts.get(FileStatus.PENDING, 0) + self._counts.get(FileStatus.UPLOADING, 0)
             if not self._force_close and self.worker is not None and queued:
-                answer = QMessageBox.question(
-                    self,
-                    "Uploads in Progress",
-                    f"{queued:,} file(s) haven't been uploaded yet. Stop syncing and quit?\n\n"
-                    "They will be uploaded the next time sync runs. To keep uploading with this "
-                    "window closed, turn on “Sync in the background” in Settings.",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                    QMessageBox.StandardButton.Cancel,
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setWindowTitle("Uploads in Progress")
+                box.setText(f"{queued:,} file(s) haven't been uploaded yet.")
+                box.setInformativeText(
+                    "Keep uploading in the background after this window closes, or stop now "
+                    "and upload them the next time sync runs."
                 )
-                if answer != QMessageBox.StandardButton.Yes:
+                keep = box.addButton("Continue in Background", QMessageBox.ButtonRole.AcceptRole)
+                stop = box.addButton("Stop and Quit", QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(keep)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is keep:
+                    event.ignore()
+                    if self._ready_for_background():
+                        self._after_window_sync(
+                            lambda: self._run_task(
+                                "Moving sync to the background…",
+                                lambda: control.start_sync(self.config_path, self.service_manager),
+                                "Background sync is running.",
+                                on_done=self._close_now,
+                            )
+                        )
+                    return
+                if clicked is not stop:
                     event.ignore()
                     return
             self._settings.setValue("main/geometry", self.saveGeometry())
@@ -1977,7 +2264,7 @@ def _overview_status(
     where = "Background sync" if background else "Sync"
     if not syncing:
         if service_installed:
-            detail = "Background sync is turned on but isn't running. Start it here or from the tray icon."
+            detail = "Background sync is set to start at login but isn't running. Click “Run in Background” to start it."
         elif not folders:
             detail = "Add a folder to upload from, then start syncing."
         else:
@@ -1993,6 +2280,32 @@ def _overview_status(
         return ("danger", "Up to date, with errors", failed_text)
     watching = f"Watching {_plural(folders, 'folder')} for new photos and videos."
     return ("success", "Up to date", watching if not background else f"{where} is running. {watching}")
+
+
+def _tray_name(platform: str) -> str:
+    return "menu bar icon" if platform == "darwin" else "tray icon"
+
+
+def _tray_area(platform: str) -> str:
+    return "menu bar" if platform == "darwin" else "system tray"
+
+
+def _background_sync_state(status, *, here: bool) -> tuple[str, str, str]:  # noqa: ANN001
+    """(tone, short state, explanation) for the Background sync card in Settings."""
+    at_login = "It starts whenever you log in." if status.installed else "It doesn't start at login."
+    if here:
+        return (
+            "accent",
+            "Syncing in this window",
+            "This window is syncing and stops when you close it. "
+            "Continue in the background to keep uploading after it closes.",
+        )
+    if status.running:
+        process = f" (process {status.pid})" if status.pid else ""
+        return ("success", "Running", f"Uploading in the background{process}. {at_login}")
+    if status.installed:
+        return ("warning", "Stopped", "Background sync is set to start at login but isn't running now.")
+    return ("", "Off", "Uploads new photos and videos without this window open. " + at_login)
 
 
 def _batch_progress(previous_queued: int | None, queued: int, done: int) -> tuple[int, int]:

@@ -100,11 +100,19 @@ To sync in the background whenever you log in, without keeping the GUI open:
 ```sh
 immich-sync-helper service install     # register and start now
 immich-sync-helper service status      # installed? running?
+immich-sync-helper service stop        # stop until started again or the next login
+immich-sync-helper service start       # start now (also works when not installed)
+immich-sync-helper service restart     # e.g. so changed settings take effect
 immich-sync-helper service uninstall   # stop and remove
 immich-sync-helper service print       # show what would be installed
 ```
 
-The GUI has the same switch: **Start at login**. Configure a server and at
+In the GUI, **Settings → Background sync** shows whether it is running and
+has the same controls: a **Start at login** switch and **Start**, **Stop** and
+**Restart** buttons. While the window itself is syncing, **Continue in
+Background** hands the work over to a background sync, and so does closing the
+window with uploads still queued, if you choose to. **Run in Background** on
+the Overview page starts one without installing anything. Configure a server and at
 least one watch folder first; `service install` refuses to register a
 background job that would immediately fail. Each platform uses a per-user
 mechanism that needs no administrator rights:
@@ -125,7 +133,9 @@ environment.
 
 `service install` (and the GUI's **Start at login**) also puts an icon in the
 macOS menu bar or the Windows / Linux system tray, which starts at every login
-alongside the background sync. Run it by hand with `immich-sync-helper tray`.
+alongside the background sync. Run it by hand with `immich-sync-helper tray`,
+or manage it from the GUI under **Settings → Menu bar icon** (**Tray icon** on
+Windows and Linux): show or quit it now, and choose whether it starts at login.
 The icon shows what the background sync is doing: blue while uploading, green
 when up to date, orange when paused, red when uploads failed, and an outline
 when the sync isn't running. Its menu has:

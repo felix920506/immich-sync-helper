@@ -110,6 +110,12 @@ def build_parser() -> argparse.ArgumentParser:
     service_status.set_defaults(func=cmd_service_status)
     service_print = service_subparsers.add_parser("print", help="Print the service definition")
     service_print.set_defaults(func=cmd_service_print)
+    for name, func, help_text in (
+        ("start", cmd_service_start, "Start background sync now (installed or not)"),
+        ("stop", cmd_service_stop, "Stop background sync until it is started again or the next login"),
+        ("restart", cmd_service_restart, "Stop and start background sync, e.g. after changing settings"),
+    ):
+        service_subparsers.add_parser(name, help=help_text).set_defaults(func=func)
 
     update_parser = subparsers.add_parser(
         "update",
@@ -369,7 +375,41 @@ def cmd_service_status(args: argparse.Namespace, config_path: Path) -> int:
         print(f"running: {'yes' if running else 'no'}")
     tray = tray_autostart_manager()
     print(f"tray icon at login: {'yes' if tray.is_installed() else 'no'} ({tray.location})")
+    from .control import sync_status, tray_status
+
+    sync = sync_status(config_path)
+    print(f"syncing now: {'yes' if sync.running else 'no'}" + (f" (pid {sync.pid})" if sync.pid else ""))
+    print(f"tray icon running: {'yes' if tray_status(config_path).running else 'no'}")
     return 0 if installed else 3
+
+
+def cmd_service_start(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    from .control import default_sync_manager, start_sync
+
+    start_sync(config_path, default_sync_manager())
+    print("Background sync is running.")
+    return 0
+
+
+def cmd_service_stop(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    from .control import default_sync_manager, stop_sync
+
+    manager = default_sync_manager()
+    stop_sync(config_path, manager)
+    later = " It starts again at your next login." if manager is not None and manager.is_installed() else ""
+    print(f"Background sync stopped.{later}")
+    return 0
+
+
+def cmd_service_restart(args: argparse.Namespace, config_path: Path) -> int:
+    del args
+    from .control import default_sync_manager, restart_sync
+
+    restart_sync(config_path, default_sync_manager())
+    print("Background sync restarted.")
+    return 0
 
 
 def cmd_service_print(args: argparse.Namespace, config_path: Path) -> int:
